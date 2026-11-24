@@ -105,8 +105,35 @@ class CloudTests(unittest.TestCase):
         s.data['assets']['video']=dict(id='video',kind='video',duration=10,file='assets/test.mp4')
         j=dict(id='job',status='preparing',spec=spec,models=s.data['settings']['models'],guide_source=dict(asset_id='video',trim_in=2,duration=4))
         s.data['jobs']=[j];c=Mock();c.upload.return_value='tail.mp4'
-        with patch('editor.comfy.validate_graph'),patch('editor.comfy.media.normalize_video') as normalize:
+        with patch('editor.cloud.validate_cloud_graph'),patch('editor.comfy.media.normalize_video') as normalize:
             graph,latent=JobRunner(s,Mock()).prepare_cloud(j,c,s.snapshot(),{})
         self.assertEqual(normalize.call_args.args[-2:],(39/24,6-39/24))
         self.assertIsNone(latent)
         self.assertEqual(graph['guide_video']['inputs']['file'],'tail.mp4')
+
+    def test_catalog_lora_validated_without_accepting_display_titles(self):
+        from editor.cloud import validate_cloud_graph
+        name='pika_h3_flex_ref2va_v1_bf16.safetensors'
+        graph={'lora':dict(class_type='LoraLoaderModelOnly',inputs=dict(lora_name=name))}
+        for rule in [[['older.safetensors']], ['COMBO', {'options':['older.safetensors']}]]:
+            schema={'LoraLoaderModelOnly':{'input':{'required':{'lora_name':rule}}}}
+            original=copy.deepcopy(schema)
+            client=Mock();client.request.return_value={'assets':[{'loader_path':name,'tags':['models','loras']}],'has_more':False}
+            validate_cloud_graph(graph,schema,client)
+            self.assertEqual(schema,original)
+            self.assertIn('include_public=true',client.request.call_args.args[0])
+            for asset in [{'name':name,'tags':['models','loras']}, {'loader_path':name,'tags':['input']}]:
+                client.request.return_value={'assets':[asset]}
+                with self.assertRaisesRegex(ValueError,'not installed or supported'):
+                    validate_cloud_graph(graph,schema,client)
+
+    def test_cloud_turbo_video_options_match_export(self):
+        from editor.workflows import h3_cloud_graph, PIKA_CLOUD_WORKFLOW, DEFAULT_MODELS
+        spec=segment();spec.update(turbo=True,prompt='Test')
+        graph=h3_cloud_graph(spec,[],DEFAULT_MODELS,'test')
+        for key in ['sigmas','sampler','video','turbo_lora']:
+            node={'sigmas':'147','sampler':'123','video':'130','turbo_lora':'145'}[key]
+            exported=PIKA_CLOUD_WORKFLOW[node]
+            self.assertEqual(graph[key]['class_type'],exported['class_type'])
+            self.assertEqual({k:v for k,v in graph[key]['inputs'].items() if not isinstance(v,list)},
+                             {k:v for k,v in exported['inputs'].items() if not isinstance(v,list)})

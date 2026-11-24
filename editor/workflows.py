@@ -1,5 +1,7 @@
 """API graphs derived from the two supplied workflows, without UI-only nodes."""
 import math
+import json
+from pathlib import Path
 
 DEFAULT_MODELS = {
     'h3_model': 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
@@ -10,6 +12,17 @@ DEFAULT_MODELS = {
     'ltx_encoder': 'gemma_3_12B_it_fp4_mixed.safetensors',
     'ltx_distilled_lora': 'ltx-2.3-22b-distilled-lora-384-1.1.safetensors',
 }
+
+
+# Source of truth for Turbo's inference settings; sample media and prompt are replaced.
+PIKA_WORKFLOW = json.loads((Path(__file__).resolve().parent.parent / 'Work Flows' / 'video_pika_h3_flex_ref2va.json').read_text())
+PIKA_CLOUD_WORKFLOW = json.loads((Path(__file__).resolve().parent.parent / 'Work Flows' / 'video_pika_h3_flex_ref2va_comfy_cloud.json').read_text())
+PIKA_MODELS = dict(h3_model=PIKA_WORKFLOW['127']['inputs']['unet_name'],
+                   h3_clip=PIKA_WORKFLOW['128']['inputs']['clip_name'],
+                   h3_video_vae=PIKA_WORKFLOW['119']['inputs']['vae_name'],
+                   h3_audio_vae=PIKA_WORKFLOW['120']['inputs']['vae_name'])
+PIKA_SIGMAS = PIKA_WORKFLOW['147']['inputs']['sigmas']
+PIKA_STEPS = len(PIKA_SIGMAS.split(',')) - 1
 
 
 def h3_frames(seconds, overlap=0):
@@ -36,11 +49,13 @@ def save_video(g, key, video, prefix, schema=None):
 
 def h3_graph(segment, refs, models, prefix, context=None, schema=None):
     g = Graph()
+    if segment.get('turbo'):
+        models = {**models, **PIKA_MODELS}
     model = g.add('model', 'UNETLoader', unet_name=models['h3_model'], weight_dtype='default')
     if segment.get('turbo'):
         model = g.add('turbo_lora', 'LoraLoaderModelOnly', model=model,
-                      lora_name='minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors', strength_model=1.0)
-    clip = g.add('clip', 'CLIPLoader', clip_name=models['h3_clip'], type='stable_diffusion', device='default')
+                      lora_name=PIKA_WORKFLOW['145']['inputs']['lora_name'], strength_model=PIKA_WORKFLOW['145']['inputs']['strength_model'])
+    clip = g.add('clip', 'CLIPLoader', clip_name=models['h3_clip'], type=PIKA_WORKFLOW['128']['inputs']['type'] if segment.get('turbo') else 'stable_diffusion', device='default')
     vae = g.add('vae', 'VAELoader', vae_name=models['h3_video_vae'])
     avae = g.add('avae', 'VAELoader', vae_name=models['h3_audio_vae'])
     inputs = dict(clip=clip, vae=vae, audio_vae=avae, prompt=segment['prompt'],
@@ -70,14 +85,18 @@ def h3_graph(segment, refs, models, prefix, context=None, schema=None):
     conditioning = g.add('context', 'MiniMaxH3MotionContext', **ctx)
     noise = g.add('noise', 'RandomNoise', noise_seed=segment['seed'])
     guider = g.add('guider', 'BasicGuider', model=model, conditioning=conditioning)
-    sampler = g.add('sampler', 'KSamplerSelect', sampler_name='res_multistep')
-    sigmas = g.add('sigmas', 'BasicScheduler', model=model, scheduler='simple', steps=4 if segment.get('turbo') else segment['steps'], denoise=1.0)
+    sampler = g.add('sampler', 'KSamplerSelect', sampler_name=PIKA_WORKFLOW['123']['inputs']['sampler_name'] if segment.get('turbo') else 'res_multistep')
+    sigmas = (g.add('sigmas', 'ManualSigmas', sigmas=PIKA_SIGMAS) if segment.get('turbo')
+              else g.add('sigmas', 'BasicScheduler', model=model, scheduler='simple', steps=segment['steps'], denoise=1.0))
     latent = g.add('sample', 'SamplerCustomAdvanced', noise=noise, guider=guider, sampler=sampler, sigmas=sigmas, latent_image=['reference', 1])
     g.add('save_latent', 'MiniMaxH3MotionContextSaveLatent', latent=latent, filename_prefix=prefix + '/latent', clip_index=1)
     video = g.add('decode', 'VAEDecode', samples=latent, vae=vae)
     audio = g.add('decode_audio', 'VAEDecodeAudio', samples=latent, vae=avae)
     trimmed = g.add('trim', 'MiniMaxH3MotionContextTrim', images=video, audio=audio, trim_frames=['context', 1], fps=24.0, match_tail=True)
     v = g.add('video', 'CreateVideo', images=trimmed, audio=['trim', 1], fps=24.0)
+    if segment.get('turbo'):
+        g['video']['inputs'].update({key:value for key,value in PIKA_WORKFLOW['130']['inputs'].items()
+                                     if key not in ('images','audio')})
     save_video(g, 'save_video', v, prefix + '/video', schema)
     return g
 
@@ -178,6 +197,9 @@ def h3_cloud_graph(segment, refs, models, prefix, guide=None, schema=None):
     No custom Motion Context nodes or server-side latent paths are required.
     """
     g=h3_graph(segment,refs,models,prefix,guide,schema)
+    if segment.get('turbo'):
+        g['turbo_lora']['inputs'].update({k:v for k,v in PIKA_CLOUD_WORKFLOW['145']['inputs'].items() if k!='model'})
+        g['video']['inputs'] = {k:v for k,v in PIKA_CLOUD_WORKFLOW['130']['inputs'].items() if k not in ('images','audio')}
     for key in ('previous','context','save_latent','trim'):
         g.pop(key,None)
     conditioning=['reference',0]

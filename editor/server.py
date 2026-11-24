@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from .store import Store, project, uid, check_project, encode_spec, segment_context, segment
 from .comfy import Comfy, JobRunner
-from .workflows import DEFAULT_MODELS
+from .workflows import DEFAULT_MODELS, PIKA_MODELS, PIKA_STEPS
 from . import media, scene_writer, cloud
 from .hosting import is_local
 from .store import generation_order
@@ -483,8 +483,10 @@ def capture(aid:str,body:dict):
 
 
 def job_record(kind,name,spec,snap,**extras):
+    models=copy.deepcopy(snap['settings']['models'])
+    if kind=='segment' and spec.get('turbo'):models.update(PIKA_MODELS)
     return dict(id=uid(),kind=kind,name=name,spec=copy.deepcopy(spec),status='queued',stage='Queued locally',progress=None,created=time.time(),
-                inference=snap['settings'].get('inference','local'),comfy_url=snap['settings']['comfy_url'],models=copy.deepcopy(snap['settings']['models']),**extras)
+                inference=snap['settings'].get('inference','local'),comfy_url=snap['settings']['comfy_url'],models=models,**extras)
 
 
 @app.post('/api/queue')
@@ -513,7 +515,7 @@ def queue(body:dict):
             for seg in scene['segments']:
                 if seg['id'] in ids:
                     seg['turbo']=turbo
-                    if turbo:seg['steps']=4
+                    if turbo:seg['steps']=PIKA_STEPS
         if target=='cloud':
             jobs=cloud.queue_segments(p,ids,snap,job_record)
             store.data['jobs'].extend(jobs)

@@ -80,7 +80,9 @@ def apply_generated_take(seg, videos, assets, spec):
         seg['trim_in'] = 0
         seg.pop('encoded_latent', None)
         # Keep the complete newly generated take and its latent endpoint aligned.
-        seg['duration'] = assets[videos[-1]]['duration']
+        # A result from an older queued request must not overwrite a newer length edit.
+        if abs(seg['duration']-spec['duration']) < 1e-6:
+            seg['duration'] = assets[videos[-1]]['duration']
 
 
 def project(name='Untitled film'):

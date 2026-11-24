@@ -51,7 +51,7 @@ The Python service stores your library, schedules jobs, and exports media. The b
 | Speech Studio | Generate dialogue following a short voice reference with the supplied LTX 2.3 workflow. |
 | Set Studio | Reconstruct Gaussian splats, stage mannequins and GLB props, pose limbs and fingers, save cameras, and render reference images. |
 | Qwen image editor | Transform a Set Studio camera render with up to nine additional image references; optionally improve the prompt with a vision model. |
-| Cloud and Turbo | Optionally queue H3 on Comfy Cloud; apply a four-step Turbo LoRA to local or cloud timeline generation. |
+| Cloud and Turbo | Optionally queue H3 on Comfy Cloud; apply a six-step Pika H3 Flex LoRA to local or cloud timeline generation. |
 | Job tracking | View progress, failures, seeds, prompt IDs, GPU telemetry, downloadable API graphs, and job-specific cancellation. |
 | Projects and portability | Manual Save/Save As, recovery copies, project ZIP import/export, complete library backups, and trusted-LAN access. |
 | Film export | Download a sequenced MP4 or a ZIP of individual clips with a scene/prompt manifest. |
@@ -187,7 +187,7 @@ Use the supplied workflow files as the dependency reference on your ComfyUI inst
 | Speech Studio | `Work Flows/LtX_2_3_Audio_References.json` | LTX 2.3 checkpoint, encoder, distilled LoRA, and audio-reference nodes. |
 | Image → Gaussian splat | `Work Flows/World-single-image-Gaussian-Splat.json` | WorldMirror V2 dependencies, including `VNCCS_LoadWorldMirrorV2Model`, `VNCCS_WorldMirrorV2_3D`, `VNCCS_SavePLY`, and `VNCCS_BackgroundPreview`. |
 | Qwen image editing | `Work Flows/Qwen_image_2.1_00071.json` | Qwen 2.1 workflow models and its custom nodes. |
-| Turbo timeline generation | Applied by the editor | `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors`. |
+| Turbo timeline generation | Applied by the editor | `pika_h3_flex_ref2va_v1_bf16.safetensors`. |
 
 The configurable default model filenames are:
 
@@ -301,7 +301,7 @@ For a reference used by a particular segment, its audio trim control opens a wav
 
 ### Seeds and sampling
 
-Enter a fixed seed to repeat an input configuration, click **Randomize** for a new visible seed, or enable **Randomize each generation** for a fresh seed per queued generation. Segment choices persist with the project; Speech Studio choices stay in its draft. Jobs record the actual seed. The normal step count comes from segment settings; [Turbo](#cloud-inference-and-turbo) overrides new timeline jobs to four steps.
+Enter a fixed seed to repeat an input configuration, click **Randomize** for a new visible seed, or enable **Randomize each generation** for a fresh seed per queued generation. Segment choices persist with the project; Speech Studio choices stay in its draft. Jobs record the actual seed. The normal step count comes from segment settings; [Turbo](#cloud-inference-and-turbo) overrides new timeline jobs to the supplied six-step Pika H3 Flex schedule.
 
 ## Motion continuity and timing
 
@@ -471,7 +471,7 @@ Cloud respects source in points and segment durations, trims the overlap prefix 
 
 To compare results, disable automatic seed randomization and use the same prompt, seed, references, resolution, duration, and steps. Keep the same source take for continuation comparisons. Both takes remain available; cloud results are labeled **Cloud Add Guide take**. Matching seeds do not guarantee matching images across different workflows.
 
-**Turbo** applies `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors` at strength 1.0 and uses four sampling steps for newly queued timeline generations. It works with local and cloud inference, preserving the configured base model. Turning it off restores normal step settings for future jobs. Existing jobs and saved segment settings are unchanged.
+**Turbo** uses the inference settings from `Work Flows/video_pika_h3_flex_ref2va.json`: `pika_h3_flex_ref2va_v1_bf16.safetensors` at strength 1 (Comfy Cloud uses the catalog name `Comy-Org/MiniMax-H3 - pika_h3_flex_ref2va_v1_bf16`), the `lcm` sampler, and `ManualSigmas` with `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0` (six steps). It also uses the supplied base model, CLIP with type `minimax`, and video/audio VAEs. These models and nodes must be available on the chosen local or cloud server. The editor supplies the segment prompt, references, resolution, duration and seed instead of the example inputs. Local latent continuation and cloud Add Guide remain supported. Turning Turbo off uses the normal configured models and segment step count; saved settings are unchanged.
 
 Cloud sends prompts and reference media to the account and consumes credits. Its key is stored separately in `data/comfy-cloud.json` with owner-only permissions and excluded from jobs/library exports; signed download hosts do not receive the key. The repository’s validation record does not establish completed live cloud execution or comparative visual quality; treat cloud as a preview integration. See the [cloud graph notes](Work%20Flows/Cloud/README.md).
 

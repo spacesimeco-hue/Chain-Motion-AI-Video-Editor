@@ -91,7 +91,11 @@ class JobRunner:
                 s.update_job(j['id'], status='cancelled', finished=time.time())
                 return
             schema = c.request('/object_info', timeout=90)
-            validate_graph(graph, schema)
+            if j.get('inference') == 'cloud':
+                from .cloud import validate_cloud_graph
+                validate_cloud_graph(graph, schema, c)
+            else:
+                validate_graph(graph, schema)
             (s.root/'graphs'/f'{j["id"]}.json').write_text(json.dumps(graph, indent=2))
             j['prompt_id'] = str(uuid.UUID(j['id']))
             with s.lock:
@@ -150,12 +154,14 @@ class JobRunner:
                             continue
                         target = s.root/'assets'/f'{uid()}.{ext}'
                         c.download({k:item[k] for k in ('filename','subfolder','type') if k in item}, target)
-                        if j.get('workflow')=='h3-cloud-add-guide' and (j.get('guide_source') or j.get('dependency')) and ext in ('mp4','webm','mov'):
+                        if j.get('workflow')=='h3-cloud-add-guide' and ext in ('mp4','webm','mov'):
                             trimmed=target.with_name(target.stem+'-trimmed.mp4')
-                            overlap=j['spec']['overlap']
+                            overlap=j['spec']['overlap'] if (j.get('guide_source') or j.get('dependency')) else 0
+                            # H3 generates a padded frame-grid length; deliver the requested shot length.
+                            requested_frames=max(1,round(j['spec']['duration']*24))
                             try:
                                 media.normalize_video(target,trimmed,j['spec']['width'],j['spec']['height'],
-                                    (h3_frames(j['spec']['duration'],overlap)-overlap)/24,overlap/24)
+                                    requested_frames/24,overlap/24)
                             finally:target.unlink(missing_ok=True)
                             target=trimmed
                         a = self.add_asset(target, j['name'] + (' · driver' if j['kind']=='speech' and ext in ('mp4','webm') else ' · Cloud Add Guide take' if j.get('workflow')=='h3-cloud-add-guide' else ' · take'), 'generated')
@@ -163,7 +169,8 @@ class JobRunner:
                         a['workflow'] = j.get('workflow','h3-local-motion-context')
                         if a['kind']=='video' and j['kind']=='segment':
                             overlap=j['spec']['overlap'] if (j.get('context') or j.get('dependency') or j.get('guide_source')) else 0
-                            a['frames']=h3_frames(j['spec']['duration'],overlap)-overlap
+                            a['frames']=(max(1,round(j['spec']['duration']*24)) if j.get('workflow')=='h3-cloud-add-guide'
+                                         else h3_frames(j['spec']['duration'],overlap)-overlap)
                             a['duration']=a['frames']/24
                         if a['kind']=='video' and j['kind']=='speech':
                             import math
@@ -380,7 +387,8 @@ class JobRunner:
             a=videos[-1];source=dict(asset_id=a['id'],trim_in=0,duration=a['duration'])
         refs=[{**snap['assets'][aid],'remote':'preflight'} for aid in spec['refs']]
         graph=h3_cloud_graph(spec,refs,j['models'],prefix,'preflight' if source else None,schema)
-        validate_graph(graph,schema)
+        from .cloud import validate_cloud_graph
+        validate_cloud_graph(graph,schema,c)
         guide=None
         if source:
             duration=spec['overlap']/24

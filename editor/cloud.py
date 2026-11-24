@@ -1,8 +1,9 @@
 """Comfy Cloud's ComfyUI-compatible transport; credentials stay out of jobs/backups."""
+import copy
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 import requests
 from .comfy import Comfy
 from .store import ordered_references
@@ -91,3 +92,36 @@ def queue_segments(p, ids, snap, record):
         jobs.append(j);queued[seg['id']]=j['id']
     if not jobs:raise ValueError('Select a generation segment. Cloud Add Guide uses imported videos directly; latent encoding is not needed.')
     return jobs
+
+
+def validate_cloud_graph(graph, schema, client):
+    """Cloud's asset catalog can contain models absent from /object_info."""
+    from .workflows import validate_graph
+    schema = copy.deepcopy(schema)
+    loaders = {'LoraLoaderModelOnly': ('lora_name', 'loras'),
+               'UNETLoader': ('unet_name', 'diffusion_models'),
+               'CLIPLoader': ('clip_name', 'text_encoders'),
+               'VAELoader': ('vae_name', 'vae')}
+    for node in graph.values():
+        if node['class_type'] not in loaders:
+            continue
+        field, folder = loaders[node['class_type']]
+        rule = schema.get(node['class_type'], {}).get('input', {}).get('required', {}).get(field)
+        if not rule:
+            continue  # Normal validation reports missing nodes/inputs.
+        choices = rule[0] if isinstance(rule[0], list) else (rule[1].get('options') if len(rule)>1 and rule[0]=='COMBO' else None)
+        name = node['inputs'].get(field)
+        if not isinstance(name, str) or choices is None or name in choices:
+            continue
+        offset = 0
+        while True:
+            result = client.request('/assets?' + urlencode(dict(name_contains=name, include_tags='models,' + folder, include_public='true', limit=100, offset=offset)), timeout=60)
+            assets = result.get('assets', [])
+            # Use the loader path, never the catalog's human-facing title.
+            if any(a.get('loader_path') == name and {'models',folder}.issubset(a.get('tags', [])) for a in assets):
+                choices.append(name)
+                break
+            if not result.get('has_more') or not assets:
+                break
+            offset += len(assets)
+    validate_graph(graph, schema)

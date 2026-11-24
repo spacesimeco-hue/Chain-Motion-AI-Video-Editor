@@ -164,3 +164,14 @@ Exact supplied full-reference candidate: detected preliminary duplicate audio se
 - Manual Save/Save As commit separate saved-project snapshots; working edits and job/Scene Writer updates remain recovery state until committed.
 - Existing libraries migrate their current projects into initial saved snapshots once. Recovery choices are offered on reopen and project selection; Manage also allows reverting.
 - 115 Python tests pass, including restart persistence, save isolation, version conflict handling, independent Save As copies, and active-job protection when reverting. JavaScript syntax checked. Live UI Save and Save As dialog verified without modifying user projects.
+
+## Cloud output duration fix (2026-10-17)
+- Recent saved jobs confirmed different requested lengths were rounded to the same H3 frame-grid length (8.92–9 seconds became 226 frames / 9.42 seconds).
+- Cloud results now remove both continuation prefix frames and frame-grid padding, delivering each job's requested duration rounded to 24 FPS. Local latent generation retains its full rounded endpoint.
+- Completing an older job no longer replaces a segment length edited after that job was queued.
+- Regression tests cover sequential durations, guide/no-guide result processing, metadata, edits during generation, and real FFmpeg trimming of two durations sharing one padded frame-grid length. No cloud credits used.
+
+## Pika H3 Flex Turbo workflow (2026-11-04)
+- Turbo now derives inference settings from the supplied `Work Flows/video_pika_h3_flex_ref2va.json`: Pika Flex LoRA, strength 1, LCM sampler, six-step ManualSigmas, minimax CLIP type, supplied base model and VAEs, and CreateVideo format inputs.
+- Sample prompt/images, resolution and duration are replaced by segment inputs. Local motion-context and cloud Add Guide continuation remain integrated. Normal generation settings are unchanged.
+- 119 Python tests passed; targeted Turbo tests rechecked after adding the supplied video-format inputs. Graph assertions cover local/cloud, on/off, continuation, dynamic references, requested duration and seed. No live inference or cloud-credit jobs submitted.
