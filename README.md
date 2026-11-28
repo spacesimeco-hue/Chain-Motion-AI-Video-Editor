@@ -1,3 +1,5 @@
+If you like the app why not support my work with a cup of coffee?
+[Buy me a cup of coffee](https://buymeacoffee.com/spacesimeco)
 
 # Quick Start Video
 <a href="https://youtu.be/kAdkr4p6UZE">
