@@ -1,9 +1,11 @@
 """API graphs derived from the two supplied workflows, without UI-only nodes."""
+from .image_models import DEFAULT_IMAGE_MODELS
 import math
 import json
 from pathlib import Path
 
 DEFAULT_MODELS = {
+    **DEFAULT_IMAGE_MODELS,
     'h3_model': 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
     'h3_clip': 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors',
     'h3_video_vae': 'minimax_h3_video_vae_fp16.safetensors',

@@ -6,6 +6,7 @@ import secrets
 from pathlib import Path
 from PIL import Image, ImageOps
 from . import llm_requests
+from .image_models import DEFAULT_IMAGE_MODELS, LOADER_INPUTS
 from .scene_writer import endpoint_url
 from .prompt_enhancer import image_content
 
@@ -44,7 +45,7 @@ def specification(body, assets, *, for_rewrite=False):
 def guide_for(model,refs):
     return MODELS[model]['edit_guide' if refs else 'text_guide']
 
-def graph(spec,images,prefix):
+def graph(spec,images,prefix,models=None):
     model=spec['model'];edit=bool(images)
     if len(images)>MODELS[model]['max_refs']: raise ValueError('Too many image references.')
     g=copy.deepcopy(json.loads((ROOT/MODELS[model]['edit' if edit else 'text']).read_text()))
@@ -85,7 +86,13 @@ def graph(spec,images,prefix):
         for value in g[key]['inputs'].values():
             if isinstance(value,list) and len(value)==2 and isinstance(value[0],str) and value[0] in g:visit(value[0])
     visit(save)
-    return {key:{'class_type':g[key]['class_type'],'inputs':g[key]['inputs']} for key in g if key in keep}
+    result={key:{'class_type':g[key]['class_type'],'inputs':g[key]['inputs']} for key in g if key in keep}
+    filenames={**DEFAULT_IMAGE_MODELS,**(models or {})}
+    for node in result.values():
+        for role,(kind,field) in LOADER_INPUTS.items():
+            if node['class_type']==kind:
+                node['inputs'][field]=filenames[f'image_{model}_{role}']
+    return result
 
 def rewrite(config,spec,store):
     if not config.get('model'):raise ValueError('Configure a language model in Scene Writer first.')

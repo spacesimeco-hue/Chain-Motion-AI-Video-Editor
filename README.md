@@ -381,6 +381,8 @@ The workflow locks the short reference at the beginning of a full-duration AV la
 
 ## Image Studio
 
+In Settings → Model filenames, expand MiniMax H3 image, Qwen 2.1 image, or Krea2 image to configure the main model, CLIP/text encoder, and VAE. Defaults come from the supplied workflows. Test connection & discover models offers filename suggestions from local ComfyUI. These settings apply to both local and cloud image jobs; use names available on the chosen service.
+
 Open **Image Studio** beside Speech Studio to generate images in a popup. Choose Local ComfyUI or Comfy Cloud, a model, aspect ratio, resolution, prompt, and seed. Krea and Qwen offer 0.5–4K on the longest edge; MiniMax offers 4–20 MP total area. Both dimensions are aligned to 32 pixels and the resulting size is shown below the menus. Results are saved to the current project's asset library and can be downloaded or reused as references. Multiple requests can be queued, monitored, and cancelled from the popup.
 
 - **MiniMax H3:** text to image or editing with up to 16 reference images.

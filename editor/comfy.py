@@ -307,7 +307,7 @@ class JobRunner:
         schema = c.request('/object_info', timeout=90)
         if j['kind']=='image':
             from .image_studio import graph as image_graph
-            graph=image_graph(spec,['preflight.png']*len(spec['refs']),prefix)
+            graph=image_graph(spec,['preflight.png']*len(spec['refs']),prefix,j.get('models'))
             if j.get('inference')=='cloud':
                 from .cloud import validate_cloud_graph
                 validate_cloud_graph(graph,schema,c)
@@ -316,7 +316,7 @@ class JobRunner:
             for aid in spec['refs']:
                 if self.cancelled(j['id']):raise ValueError('Cancelled')
                 images.append(c.upload(s.asset_path(snap['assets'][aid])))
-            return image_graph(spec,images,prefix),None
+            return image_graph(spec,images,prefix,j.get('models')),None
         if j['kind']=='set-image':
             from .set_image import image_graph
             ids=[spec['image_id']]+spec['refs']

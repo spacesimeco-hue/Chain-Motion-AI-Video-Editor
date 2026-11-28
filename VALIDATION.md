@@ -216,3 +216,9 @@ Exact supplied full-reference candidate: detected preliminary duplicate audio se
 - Retain completed rewrites as per-project browser drafts and display a separate returned-rewrite field with an explicit Use this rewrite action. Closing the popup no longer discards a completed response; unrelated seed/name/inference changes no longer prevent replacement. Prompt edits retain both the user's text and the returned candidate.
 - Frontend regression checks pass for inline errors, successful delivery after seed changes, preserving concurrent prompt edits, manually applying candidates, and saving replies after the dialog closes. JavaScript syntax checks pass.
 - Scene Writer also returns responses directly, then persists its draft on the client; it does not retrieve LLM replies from the database. The exact remote-computer failure was not reproduced, so LAN-specific root cause remains unconfirmed. No live LLM request or GitHub push submitted for this change.
+
+### Image Studio model filename settings (2026-11-28)
+
+- Added saved main-model, CLIP/text-encoder, and VAE filenames for MiniMax H3 image, Qwen 2.1, and Krea2, initialized from supplied workflows. Existing settings retain their values on migration.
+- Local model discovery includes the image loaders. Local/cloud image graphs use each queued job's filename snapshot for preflight and submission; inactive workflow rewrite loaders are not exposed.
+- Settings groups are collapsible by model family. All 139 Python tests pass, including custom filenames across text/edit graphs, save/reopen persistence, and queue isolation. Frontend syntax passes. No live inference or push performed.

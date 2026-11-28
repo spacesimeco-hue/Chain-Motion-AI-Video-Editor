@@ -191,6 +191,7 @@ class Store:
             p = project()
             self.data = dict(projects={p['id']:p}, assets={}, jobs=[], settings=dict(comfy_url='http://192.168.88.253:8188', models=DEFAULT_MODELS.copy()))
             self.save()
+        self.data['settings']['models']={**DEFAULT_MODELS,**self.data['settings'].get('models',{})}
         for p in self.data['projects'].values():
             if migrate_writer_references(p):
                 p['version']+=1

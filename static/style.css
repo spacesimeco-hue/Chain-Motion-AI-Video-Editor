@@ -1845,3 +1845,6 @@ summary::marker {
 .image-studio-result img { width:100%;max-height:240px;object-fit:contain; }
 .image-studio-result > button:first-child { display:block;width:100%;padding:0; }
 @media(max-width:760px){.image-studio{grid-template-columns:1fr;}}
+
+.model-settings-group { margin:10px 0;padding:10px;border:1px solid var(--border);border-radius:6px; }
+.model-settings-group summary { cursor:pointer;font-weight:600; }

@@ -19,6 +19,7 @@ from .comfy import Comfy, JobRunner
 from .workflows import DEFAULT_MODELS, PIKA_MODELS, PIKA_STEPS
 from . import media, scene_writer, cloud, library, llm_requests, image_studio
 from .hosting import is_local
+from .image_models import IMAGE_MODEL_INPUTS
 from .store import generation_order
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -411,8 +412,11 @@ def settings(body:dict):
     Comfy(body['comfy_url'])
     if any(j['status'] in ('queued','preparing','submitting','running','recovering','cancelling') for j in store.snapshot()['jobs']):
         raise ValueError('Finish or cancel active jobs before changing the connection or models.')
+    filenames=body.get('models',{})
+    if not isinstance(filenames,dict) or any(not isinstance(v,str) or not v.strip() or len(v)>1024 for v in filenames.values()):
+        raise ValueError('Model filenames must be nonempty text (up to 1,024 characters).')
     with store.lock:
-        store.data['settings'] = dict(comfy_url=body['comfy_url'].rstrip('/'),models={**DEFAULT_MODELS,**body.get('models',{})})
+        store.data['settings'] = dict(comfy_url=body['comfy_url'].rstrip('/'),models={**DEFAULT_MODELS,**store.data['settings'].get('models',{}),**{k:v.strip() for k,v in filenames.items()}})
         store.save()
     return store.data['settings']
 
@@ -433,6 +437,7 @@ def capabilities(url:str|None=None):
     pairs = {'h3_model':('UNETLoader','unet_name'), 'h3_clip':('CLIPLoader','clip_name'), 'h3_video_vae':('VAELoader','vae_name'),
              'h3_audio_vae':('VAELoader','vae_name'), 'ltx_checkpoint':('CheckpointLoaderSimple','ckpt_name'), 'ltx_encoder':('LTXAVTextEncoderLoader','text_encoder'),
              'ltx_distilled_lora':('LoraLoaderModelOnly','lora_name')}
+    pairs.update(IMAGE_MODEL_INPUTS)
     models={}
     for key,(node,inp) in pairs.items():
         rule = schema.get(node,{}).get('input',{}).get('required',{}).get(inp,[])

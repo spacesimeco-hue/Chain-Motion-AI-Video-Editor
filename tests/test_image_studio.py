@@ -52,6 +52,24 @@ class ImageStudioTests(unittest.TestCase):
         with patch.object(server,'store',self.s),patch.object(server.app.state,'hosting',Mock(lan=True),create=True),patch('editor.scene_writer.read_config',return_value=dict(endpoint='http://localhost:1234',model='vision-llm')),patch('editor.image_studio.llm_requests.post',return_value=response):
             asyncio.run(exercise())
 
+    def test_custom_image_model_files_and_persistence(self):
+        from editor.image_models import DEFAULT_IMAGE_MODELS, LOADER_INPUTS
+        overrides={key:'custom/'+key+'.safetensors' for key in DEFAULT_IMAGE_MODELS}
+        with patch.object(server,'store',self.s):
+            server.settings(dict(comfy_url='http://localhost:8188',models=overrides))
+            job=server.queue_image(dict(project_id=self.pid,model='minimax',prompt='Test'))
+        self.s.data['settings']['models']['image_minimax_model']='later.safetensors'
+        self.assertEqual(job['models']['image_minimax_model'],overrides['image_minimax_model'])
+        for model in ['minimax','qwen','krea']:
+            for refs in ([[],['ref.png']] if model!='krea' else [[]]):
+                g=studio.graph(dict(model=model,width=2016,height=2016,prompt='Test',seed=1),refs,'test',overrides)
+                for role,(kind,field) in LOADER_INPUTS.items():
+                    values=[n['inputs'][field] for n in g.values() if n['class_type']==kind]
+                    self.assertEqual(values,[overrides[f'image_{model}_{role}']])
+        restored=Store(self.tmp.name)
+        try:self.assertEqual(restored.data['settings']['models']['image_qwen_vae'],overrides['image_qwen_vae'])
+        finally:restored._close_db()
+
     def test_model_resolution_ranges(self):
         for model in ['minimax','qwen','krea']:
             valid=[(2016,2016),(6304,3168)] if model=='minimax' else [(512,224),(4096,2304)]
