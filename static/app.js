@@ -1,4 +1,4 @@
-import {showImageStudio} from '/static/image-studio.js';
+import {showImageStudio} from '/static/image-studio.js?v=lan-rewrite-20261128';
 import {cancellableLLM} from '/static/llm-request.js';
 import {changeTimelineRange} from '/static/timeline-range.js';
 import {orderedReferences,moveImageReference} from '/static/reference-order.js';

@@ -5,8 +5,10 @@ const active=['queued','preparing','submitting','running','recovering','cancelli
 export async function showImageStudio(ctx){
  const {$,api,esc,modal,toast,getProject,cacheAssets,showAsset,showCloudSetup}=ctx;
  const pid=getProject().id,models=await api('/api/image-studio/models');
- const d=drafts.get(pid)||{model:'minimax',prompt:'',refs:[],name:'',aspect:'1:1',resolution:4,seed:42,randomize_seed:true,inference:'local'};
+ let saved;try{saved=JSON.parse(localStorage.getItem('frameforge-image-'+pid))}catch{}
+ const d=drafts.get(pid)||saved||{model:'minimax',prompt:'',refs:[],name:'',aspect:'1:1',resolution:4,seed:42,randomize_seed:true,inference:'local'};
  drafts.set(pid,d);
+ const persist=()=>{try{localStorage.setItem('frameforge-image-'+pid,JSON.stringify(d))}catch{}};
  let assets=await api('/api/library/resolve',{ids:d.refs}),uploading=false,rewriting=false,previous=null;
  modal('Image Studio',`<div id="image-studio" class="image-studio"><div>
  <div class="row"><label class="field"><span>Model</span><select id="image-model">${Object.entries(models).map(([id,m])=>`<option value="${id}" ${d.model===id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></label>
@@ -14,6 +16,7 @@ export async function showImageStudio(ctx){
  <button id="image-cloud-setup" class="small">Cloud setup</button><p id="image-mode" class="hint"></p>
  <label class="field"><span>Output name</span><input id="image-name" value="${esc(d.name)}" placeholder="Optional image name"></label>
  <label class="field"><span>Prompt</span><textarea id="image-prompt" rows="8" placeholder="Describe the image you want, or the changes to your references…">${esc(d.prompt)}</textarea></label>
+ <section id="image-rewrite-result" hidden><h3>Rewritten prompt</h3><textarea id="image-rewrite-candidate" rows="5" readonly aria-label="Returned rewrite"></textarea><button id="image-apply-rewrite" class="small">Use this rewrite</button><p class="hint">The latest completed rewrite is retained here, even if you change settings while waiting.</p></section>
  <p id="image-error" class="job-error" role="alert" hidden></p>
  <div class="row"><button id="image-rewrite" class="small">✦ Rewrite prompt</button><button id="image-cancel-rewrite" class="small" hidden>Cancel</button><button id="image-undo-rewrite" class="small" hidden>Undo rewrite</button></div>
  <p class="hint">Rewriting uses the LLM configured in Scene Writer. The model guide changes automatically when references are added or removed.</p>
@@ -35,7 +38,10 @@ export async function showImageStudio(ctx){
  };
  const status=text=>{if(live())$('#image-status').textContent=text};
  const spec=()=>({...d,refs:d.model==='krea'?[]:[...d.refs],project_id:pid});
- const fingerprint=()=>JSON.stringify(spec());
+ const fingerprint=()=>JSON.stringify({prompt:d.prompt,model:d.model,refs:spec().refs,width:d.width,height:d.height});
+ function showCandidate(){if(!live())return;$('#image-rewrite-result').hidden=!d.rewriteCandidate;$('#image-rewrite-candidate').value=d.rewriteCandidate||'';}
+ function applyRewrite(){previous={before:d.prompt,after:d.rewriteCandidate};d.prompt=d.rewriteCandidate;persist();$('#image-prompt').value=d.prompt;$('#image-undo-rewrite').hidden=false;}
+ $('#image-apply-rewrite').onclick=guard(()=>{if(d.rewriteCandidate)applyRewrite()});
  function renderRefs(){
   const m=models[d.model],editing=d.model!=='krea'&&d.refs.length>0;
   $('#image-mode').textContent=`${m.name} · ${editing?'Image editing':'Text to image'} · ${editing?'image-edit':'text-to-image'} prompt guide`;
@@ -83,12 +89,17 @@ export async function showImageStudio(ctx){
  for(const key of ['prompt','name','seed'])$('#image-'+key).oninput=e=>{d[key]=key==='seed'?Number(e.target.value):e.target.value};
  $('#image-random').onchange=e=>d.randomize_seed=e.target.checked;
  $('#image-cloud-setup').onclick=guard(showCloudSetup);
- $('#image-done').onclick=()=>$('#modal').close();
+ $('#image-done').onclick=()=>{persist();$('#modal').close()};
  $('#image-rewrite').onclick=guard(async()=>{
   const original=d.prompt,before=fingerprint();rewriting=true;renderRefs();status('Rewriting with the Scene Writer LLM…');
   try{const result=await cancellableLLM(api,'/api/image-studio/rewrite',spec(),$('#image-cancel-rewrite'));
-   if(!live()||fingerprint()!==before){toast('Rewrite discarded because the image request changed.');return}
-   previous={before:original,after:result.rewritten_prompt};d.prompt=result.rewritten_prompt;$('#image-prompt').value=d.prompt;$('#image-undo-rewrite').hidden=false;status('Prompt rewritten. Review it before generating.');
+   if(typeof result.rewritten_prompt!=='string'||!result.rewritten_prompt.trim())throw Error('The server returned no rewritten prompt. Your original prompt was kept.');
+   d.rewriteCandidate=result.rewritten_prompt;persist();showCandidate();
+   if(fingerprint()===before){
+    previous={before:original,after:result.rewritten_prompt};d.prompt=result.rewritten_prompt;persist();
+    if(live()){$('#image-prompt').value=d.prompt;$('#image-undo-rewrite').hidden=false;status('Prompt rewritten. Review it before generating.');}
+   }else status('Rewrite ready below. Your edited prompt was kept; choose Use this rewrite to replace it.');
+   if(!live())toast('Image rewrite saved. Reopen Image Studio to review it.');
   }catch(e){if(e.name!=='AbortError'){status('Rewrite failed. Your original prompt was kept.');throw e;}status('Cancelled. Your prompt was kept. The remote model may finish in the background.');}
   finally{rewriting=false;if(live())renderRefs()}
  });
@@ -126,7 +137,7 @@ export async function showImageStudio(ctx){
   }finally{polling=false}
  }
  $('#image-jobs-more').onclick=guard(()=>poll(true));
- updateSize();renderRefs();await poll();
+ updateSize();renderRefs();showCandidate();await poll();
  const tick=async()=>{if(!live())return;try{await poll()}catch(e){status(e.message)}finally{if(live())setTimeout(tick,3000)}};
  setTimeout(tick,3000);
 }

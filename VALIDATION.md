@@ -209,3 +209,10 @@ Exact supplied full-reference candidate: detected preliminary duplicate audio se
 - Prompt rewrites no longer apply rendering-size limits, allowing older browser drafts to rewrite while generation remains validated.
 - Image Studio failures display persistently inside the dialog with an alert and retain the original prompt. Versioned frontend assets ensure LAN browsers reload the fix.
 - Nine backend Image Studio tests pass, including a simulated LAN-origin request through middleware returning a plain-text LLM answer. A frontend test verifies visible error text, restored controls, and preserved prompt. No live LLM inference submitted; exact reported remote reply was not available. Restarted the idle editor; changes remain local.
+
+### Remote-browser Image Studio result retention (2026-11-28)
+
+- Corrected cache versioning on the actual absolute Image Studio import in app.js.
+- Retain completed rewrites as per-project browser drafts and display a separate returned-rewrite field with an explicit Use this rewrite action. Closing the popup no longer discards a completed response; unrelated seed/name/inference changes no longer prevent replacement. Prompt edits retain both the user's text and the returned candidate.
+- Frontend regression checks pass for inline errors, successful delivery after seed changes, preserving concurrent prompt edits, manually applying candidates, and saving replies after the dialog closes. JavaScript syntax checks pass.
+- Scene Writer also returns responses directly, then persists its draft on the client; it does not retrieve LLM replies from the database. The exact remote-computer failure was not reproduced, so LAN-specific root cause remains unconfirmed. No live LLM request or GitHub push submitted for this change.
