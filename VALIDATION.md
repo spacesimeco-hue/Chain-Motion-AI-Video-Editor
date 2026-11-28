@@ -175,3 +175,30 @@ Exact supplied full-reference candidate: detected preliminary duplicate audio se
 - Turbo now derives inference settings from the supplied `Work Flows/video_pika_h3_flex_ref2va.json`: Pika Flex LoRA, strength 1, LCM sampler, six-step ManualSigmas, minimax CLIP type, supplied base model and VAEs, and CreateVideo format inputs.
 - Sample prompt/images, resolution and duration are replaced by segment inputs. Local motion-context and cloud Add Guide continuation remain integrated. Normal generation settings are unchanged.
 - 119 Python tests passed; targeted Turbo tests rechecked after adding the supplied video-format inputs. Graph assertions cover local/cloud, on/off, continuation, dynamic references, requested duration and seed. No live inference or cloud-credit jobs submitted.
+
+## Library performance and editing reliability (2026-11-27)
+
+- 124 Python tests and 10 JavaScript test files pass. Added coverage for JSON-to-SQLite migration, saved/recovery separation, incremental record commits, delta deletions, restart persistence, concurrent identical uploads, metadata preservation, edits during an in-flight recovery save, failed-save retries, and stale/focused refresh handling.
+- Browser smoke check loaded the existing 7,857-asset library, project timeline, and properties. Asset cards initially render 100 entries with Show more; search still covers the whole library.
+- On a temporary copy of the existing library, old full JSON serialization took 92.3 ms; a single-project SQLite transaction took 2.2 ms. This is a local sample, not an end-to-end latency guarantee. Initial compact state was approximately 13.8 MB versus 50.3 MB of pretty-printed legacy state; a sample project delta was 1.6 KB and an unchanged response 19 bytes.
+- Active storage is library.sqlite3; legacy library.json remains untouched as a migration backup. Portable backups continue to export current records as library.json. No generation jobs were submitted and no GitHub push was performed.
+
+## Project-scoped asset browsing and history (2026-11-27)
+
+- Added membership migration, shared-library controls, 60-record asset queries with server-side search/filtering, explicit asset resolution, and 30-record project history queries. Scoped editor state excludes unrelated assets, unused take metadata, and completed job history.
+- Regression tests cover migration idempotence, existing saved/take links, scoped and shared paging, deferred history, asset updates for newly referenced existing media, duplicate uploads across projects, Save As membership, deletion without lost media, stale search-response rejection, and retaining loaded history during refresh.
+- Browser checks verified current-project filtering, Shared displaying 60 assets with Show more, project history loading 30 then 60 jobs, and Scene Writer displaying 60 searchable project images without errors. Existing database backed up before migration to data/library-before-project-scopes.sqlite3.
+- Added page/script cache revalidation after the browser loaded stale HTML during verification. No rendering jobs submitted or GitHub pushes performed.
+
+## Image Studio and LLM cancellation (2026-11-27)
+
+- All 135 Python tests and 25 JavaScript tests pass. New coverage includes model/reference limits, supplied workflow construction, guide selection, configured LLM use, local/cloud queue isolation, image result persistence, cancellation propagation, and rejection of late replies.
+- Validated all five graph variants against the live Comfy Cloud node schema and model catalog: MiniMax text and 16-reference editing, Qwen text and 10-reference editing, and Krea text generation. No rendering jobs or paid inference were submitted.
+- Browser verified the popup beside Speech Studio, Krea's hidden reference controls, Qwen's ten-reference limit display, paged project asset selection, and automatic switching to the image-edit guide after adding a reference. No browser errors.
+- Restarted the idle editor to load the new endpoints. Live image output quality and end-to-end inference remain untested. All changes remain local; no GitHub push.
+
+### Image Studio resolution presets and thumbnail grid
+
+- Added eight common aspect ratios and model-specific resolution menus: 0.5–4K longest edge for Qwen/Krea and 4–20 MP for MiniMax. All output dimensions align to 32 pixels; backend rejects dimensions outside model ranges.
+- Seven Image Studio backend tests pass. Preset tests cover every model/ratio/resolution combination, area boundaries, aspect-ratio tolerance, and alignment; frontend syntax check passes.
+- Browser verified 4K 16:9 produces 4096×2304, MiniMax defaults to 2016×2016 (4.06 MP), and selected references render as 72×72 thumbnails in a CSS grid. Bumped the stylesheet version after detecting cached old styles. No render jobs submitted.

@@ -1,11 +1,3 @@
-
-# Quick Start Video
-<a href="https://youtu.be/kAdkr4p6UZE">
-  <img width="400" alt="Get Started Video" src="https://github.com/user-attachments/assets/2de7febb-5c68-435a-83f7-014a00f36729" />
-</a>
-
-
-
 # Frameforge
 
 Frameforge is a local video studio for creating scene-based AI videos with ComfyUI. Organize references, write prompts, generate and compare takes, connect motion between segments, stage 3D reference images, and export a finished film from one browser workspace.
@@ -28,6 +20,7 @@ The Python service stores your library, schedules jobs, and exports media. The b
 - [Motion continuity and timing](#motion-continuity-and-timing)
 - [Scene Writer](#scene-writer)
 - [Speech Studio](#speech-studio)
+- [Image Studio](#image-studio)
 - [Set Studio](#set-studio)
 - [Cloud inference and Turbo](#cloud-inference-and-turbo)
 - [Generation queue](#generation-queue)
@@ -386,6 +379,18 @@ A 4-second generation with a 1.5-second prefix produces a **2.5-second finished 
 
 The workflow locks the short reference at the beginning of a full-duration AV latent and generates the remaining audio. It retains the supplied first sampling schedule, omits the spatial upscaler/second pass for the small driving video, and needs no speaker-ID LoRA. Words and voice consistency remain generative and require listening review. Audio is a generation reference, not an independently mixed timeline soundtrack.
 
+## Image Studio
+
+Open **Image Studio** beside Speech Studio to generate images in a popup. Choose Local ComfyUI or Comfy Cloud, a model, aspect ratio, resolution, prompt, and seed. Krea and Qwen offer 0.5–4K on the longest edge; MiniMax offers 4–20 MP total area. Both dimensions are aligned to 32 pixels and the resulting size is shown below the menus. Results are saved to the current project's asset library and can be downloaded or reused as references. Multiple requests can be queued, monitored, and cancelled from the popup.
+
+- **MiniMax H3:** text to image or editing with up to 16 reference images.
+- **Qwen 2.1:** text to image or editing with up to 10 reference images.
+- **Krea2 Turbo:** text to image only; reference controls are hidden.
+
+Drop image files into the reference area, click to upload, or choose existing images from the current project or Shared library. **Rewrite prompt** uses the endpoint and model configured in Scene Writer and the supplied model-specific guide. MiniMax and Qwen automatically choose the text-to-image or image-edit guide based on whether references are present.
+
+LLM requests in Image Studio, Scene Writer, asset descriptions, and the Set Studio prompt improver display a **Cancel** button while pending. Cancellation keeps the previous text and discards late responses; the remote LLM may continue computing if its server does not support stopping inference.
+
 ## Set Studio
 
 Open **Set Studio** from the workspace tabs. It is a separate 3D workspace for making image references. Use **Save set** to retain objects, poses, attachments, cameras, colors, and image-edit settings. **Save as…** copies the current set, including unsaved changes, under another name; media assets are reused. Saved sets are included in full-library backups.
@@ -536,7 +541,17 @@ LAN mode has **no sign-in**. Connected users share the library, projects, and qu
 
 Disable **LAN access** to return to local use. Remote clients disconnect; continue on the host’s local address. `--local-only` overrides a remembered LAN setting at launch. `--host <LAN-IP>` binds to one specific interface.
 
+## Project and shared asset libraries
+
+The asset library opens in **Current project** mode. Uploads belong to the current project; generated takes and references used by the project are included automatically. Switch to **Shared library** to browse reusable media across projects. Asset details provide **Share across projects**, **Remove from Shared library**, and **Add to current project library** controls. Sharing and linking reuse the same media file, including when identical files are uploaded into different projects.
+
+Existing libraries migrate automatically: assets used by saved or working projects and their generation jobs gain project links, while legacy assets stay discoverable in Shared. Save As carries the source project's asset links into the copy. Deleting a project's last link makes its remaining media available in Shared rather than discarding it.
+
+Search and folder/type filters cover the complete selected library, with 60 assets fetched per page. References, Scene Writer images, and Speech Studio references also support project/shared browsing and paging. Timeline preview/reference metadata loads for the current project, and selecting a segment fetches its take metadata. The generation queue loads 30 current-project history entries at a time; **Load older project jobs** fetches more. Active jobs across projects remain visible for monitoring and cancellation.
+
 ## Backup and moving your library
+
+The editor stores library records in `data/library.sqlite3` using incremental SQLite transactions. Existing `library.json` libraries migrate automatically; the original JSON stays as a migration backup and is no longer updated. Use the backup command below for a current portable backup. Stop the editor before copying its data folder manually.
 
 ### Complete library backup
 

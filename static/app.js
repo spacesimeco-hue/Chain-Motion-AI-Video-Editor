@@ -1,7 +1,9 @@
+import {showImageStudio} from '/static/image-studio.js';
+import {cancellableLLM} from '/static/llm-request.js';
 import {changeTimelineRange} from '/static/timeline-range.js';
 import {orderedReferences,moveImageReference} from '/static/reference-order.js';
 import { HELP, LEGACY_HELP, parsePrompt, joinPrompt, editPromptPart } from "/static/prompt-fields.js?v=4";
-import { showSceneWriter } from "/static/scene-writer.js?v=sections-only-1";
+import { showSceneWriter } from "/static/scene-writer.js?v=project-library-1";
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const esc = (s) =>
@@ -51,11 +53,64 @@ let state,
   playingSequence = false,
   refreshing = false;
 let speechDraft = {};
-async function api(path, body, method = "POST") {
+let recoveryPromise = null, localRecoveryTimer;
+function protectLocalRecovery() {
+  clearTimeout(localRecoveryTimer);
+  if (dirty) { try { localStorage.setItem("frameforge-unsaved", JSON.stringify(project)); } catch {} }
+}
+function editorStateURL(since="") {
+  return "/api/state?compact=true&project_id=" + encodeURIComponent(project?.id || localStorage.getItem("frameforge-project") || "") + "&since=" + encodeURIComponent(since);
+}
+let libraryScope="project", libraryPage={items:[],total:0,folders:[]}, libraryKey="", libraryRequest=0;
+let assetOwner=null, assetSearchTimer, historyItems=[], historyTotal=0, historyCompleted=0, historyRequest=0;
+async function ensureAssets(ids) {
+  const pid=project.id;
+  const missing=[...new Set(ids.filter(Boolean))].filter(id=>!state.assets[id]);
+  for(let i=0;i<missing.length;i+=500){
+    const result=await api('/api/library/resolve',{ids:missing.slice(i,i+500)});
+    if(project.id!==pid)return false;
+    Object.assign(state.assets,result);
+  }
+  return missing.length>0;
+}
+async function hydrateProjectAssets() {
+  const pid=project.id, sid=segment()?.id;
+  const ids=project.scenes.flatMap(sc=>[...sc.refs,...sc.segments.flatMap(s=>[...s.refs,s.main,s.continuation,...Object.keys(s.audio_trims||{})])]);
+  ids.push(...(segment()?.takes||[]));
+  if(await ensureAssets(ids)){
+    if(project.id!==pid || segment()?.id!==sid)return;
+    renderTimeline();renderPreview();
+    if(!$("#properties").contains(document.activeElement))renderProperties();
+  }
+}
+async function loadAssetPage(more=false) {
+  const pid=project.id, request=++libraryRequest;
+  const key=JSON.stringify([pid,libraryScope,filter,folder,search,state.assets_revision]);
+  libraryKey=key;
+  const offset=more?libraryPage.items.length:0;
+  const query=new URLSearchParams({project_id:pid,scope:libraryScope,kind:filter,folder,search,offset,limit:60});
+  try {
+    const result=await api('/api/library/assets?'+query);
+    if(request!==libraryRequest || project.id!==pid)return;
+    Object.assign(state.assets,Object.fromEntries(result.items.map(a=>[a.id,a])));
+    libraryPage={...result,items:more?[...libraryPage.items,...result.items]:result.items};
+    renderLoadedAssets();
+  } catch(error){if(request===libraryRequest){libraryKey="";toast(error.message,true)}}
+}
+function renderAssets() {
+  const key=JSON.stringify([project.id,libraryScope,filter,folder,search,state.assets_revision]);
+  if(key!==libraryKey){
+    libraryPage={items:[],total:0,folders:[]};
+    $("#asset-list").textContent="Loading assets…";
+    void loadAssetPage();
+  }else renderLoadedAssets();
+}
+async function api(path, body, method = "POST", options = {}) {
   const r = await fetch(path, {
+    signal: options.signal,
     method: body === undefined ? "GET" : method,
     headers:
-      body instanceof FormData ? {} : { "Content-Type": "application/json" },
+      {...(body instanceof FormData ? {} : { "Content-Type": "application/json" }), ...options.headers},
     body:
       body === undefined
         ? undefined
@@ -114,14 +169,15 @@ function projectContent(p) {
   return JSON.stringify(copy);
 }
 function hasUnfinalizedChanges() {
-  return projectContent(project) !== projectContent(state?.saved_projects?.[project?.id]);
+  return dirty || projectContent(project) !== projectContent(state?.saved_projects?.[project?.id]);
 }
 function updateSaveState() {
   if (!project) return;
-  $("#save-state").textContent = hasUnfinalizedChanges()
+  const pending = hasUnfinalizedChanges();
+  $("#save-state").textContent = pending
     ? (dirty ? "Unsaved changes · recovery pending" : "Unsaved changes · recovery protected") : "Saved";
-  $("#save-state").className = hasUnfinalizedChanges() ? "pending" : "";
-  $("#save-project").textContent = hasUnfinalizedChanges() ? "Save *" : "Save";
+  $("#save-state").className = pending ? "pending" : "";
+  $("#save-project").textContent = pending ? "Save *" : "Save";
   $("#save-project").title = $("#save-state").textContent + " · Ctrl+S";
 }
 async function manualSave(name) {
@@ -165,7 +221,7 @@ function offerRecovery() {
   $("#discard-work").onclick = guard(async () => {
     clearTimeout(saveTimer);
     while (saving) await new Promise(resolve => setTimeout(resolve, 100));
-    const latest = (await api("/api/state")).projects[project.id];
+    const latest = (await api(editorStateURL())).projects[project.id];
     const result = await api(`/api/projects/${project.id}/discard-recovery`, {version:latest.version});
     project = clone(result); savedProject = clone(result); state.projects[result.id] = clone(result);
     dirty = false; undo = []; redo = [];
@@ -176,21 +232,25 @@ function offerRecovery() {
   });
 }
 function changed(render = true) {
+  const wasDirty = dirty;
   dirty = true;
-  try { localStorage.setItem("frameforge-unsaved", JSON.stringify(project)); } catch {}
-  $("#save-state").textContent = "Unsaved changes · protecting recovery…";
-  $("#save-state").className = "pending";
-  updateSaveState();
+  clearTimeout(localRecoveryTimer);
+  localRecoveryTimer = setTimeout(protectLocalRecovery, 1000);
+  if (!wasDirty) updateSaveState();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => guard(syncRecovery)(), 500);
+  saveTimer = setTimeout(() => guard(syncRecovery)(), 1000);
   if (render) renderAll();
 }
-async function syncRecovery() {
+function syncRecovery() {
   clearTimeout(saveTimer);
-  if (saving) {
-    await new Promise((r) => setTimeout(r, 100));
-    return syncRecovery();
-  }
+  if (recoveryPromise) return recoveryPromise;
+  recoveryPromise = (async () => {
+    while (dirty) await pushRecovery();
+  })().finally(() => { recoveryPromise = null; });
+  return recoveryPromise;
+}
+async function pushRecovery() {
+  protectLocalRecovery();
   if (!dirty) return;
   saving = true;
   const snapshot = clone(project);
@@ -200,7 +260,7 @@ async function syncRecovery() {
       result = await api("/api/projects/" + project.id, snapshot, "PUT");
     } catch (e) {
       if (e.status !== 409) throw e;
-      const latest = (await api("/api/state")).projects[project.id];
+      const latest = (await api(editorStateURL())).projects[project.id];
       const clean = (p) => {
         const c = clone(p);
         delete c.version;
@@ -255,8 +315,6 @@ async function syncRecovery() {
       localStorage.removeItem("frameforge-unsaved");
       updateSaveState();
 
-    } else {
-      saveTimer = setTimeout(() => guard(syncRecovery)(), 100);
     }
   } finally {
     saving = false;
@@ -301,6 +359,9 @@ function selectSegment(sid, gid, shift = false) {
   renderAll();
 }
 function renderAll() {
+  if(assetOwner && assetOwner!==project.id){state.assets={};libraryKey="";historyItems=[];libraryScope="project";$("#asset-scope").value="project";}
+  assetOwner=project.id;
+  void guard(hydrateProjectAssets)();
   if (!scene()) {
     sceneId = null;
     segmentId = null;
@@ -351,14 +412,10 @@ function wave(a, big = false) {
 function assetCard(a, picker = false) {
   return `<div class="asset ${a.kind === "audio" ? "audio-card" : ""}" draggable="true" data-asset="${a.id}"><div class="asset-thumb">${a.kind === "audio" ? wave(a) : `<img draggable="false" loading="lazy" src="${url(a.id, true)}" alt="${esc(a.name)}">`}<span class="asset-kind">${a.kind === "image" ? "IMG" : fmt(a.duration)}</span>${picker ? "" : `<button class="asset-add" title="Add reference to selected segment" data-add="${a.id}">＋</button>`}</div><div class="asset-name">${esc(a.name)}</div><div class="asset-meta">${esc(a.folder || a.source)}${a.latent ? " · ◇ latent" : ""}</div></div>`;
 }
-function renderAssets() {
-  const assets = Object.values(state.assets).sort(
-    (a, b) => b.created - a.created,
-  );
-  $("#asset-count").textContent = assets.length;
-  const folders = [
-    ...new Set(assets.map((a) => a.folder).filter(Boolean)),
-  ].sort();
+function renderLoadedAssets() {
+  const assets=libraryPage.items;
+  $("#asset-count").textContent=libraryPage.total;
+  const folders=libraryPage.folders;
   $("#folder-filter").innerHTML =
     '<option value="">All folders</option>' +
     folders
@@ -367,16 +424,11 @@ function renderAssets() {
           `<option ${f === folder ? "selected" : ""} value="${esc(f)}">${esc(f)}</option>`,
       )
       .join("");
-  const list = assets.filter(
-    (a) =>
-      (filter === "all" || a.kind === filter) &&
-      (!folder || a.folder === folder) &&
-      (!search ||
-        [a.name, a.folder, ...a.tags].join(" ").toLowerCase().includes(search)),
-  );
+  const list = assets;
   $("#asset-list").innerHTML = list.length
-    ? list.map((a) => assetCard(a)).join("")
+    ? list.map((a) => assetCard(a)).join("") + (libraryPage.total > list.length ? `<button id="more-assets" class="small">Show more (${libraryPage.total - list.length} remaining)</button>` : "")
     : `<div class="empty-assets"><span class="empty-icon">▧</span><b>${assets.length ? "No matching assets" : "Build your visual vocabulary"}</b>${assets.length ? "Try another search or filter." : "Import images, video, and audio.<br>Group your references by scene<br>and bring them into every shot."}${assets.length ? "" : '<br><button class="small" id="library-import" style="margin-top:16px">＋ Import assets</button>'}</div>`;
+  $("#more-assets")?.addEventListener("click", guard(() => loadAssetPage(true)));
   $("#library-import")?.addEventListener("click", () =>
     $("#file-input").click(),
   );
@@ -484,12 +536,12 @@ function setupPromptFields(s) {
           part.header = (joinPrompt(parts) ? '\n\n' : '') + part.label + ': ';
           part.missing = false;
         }
-        full.value = editPromptPart(parts,index,input.value);
-        full.dispatchEvent(new Event('input'));
+        s.prompt = editPromptPart(parts,index,input.value);
+        changed(false);
       };
     });
   };
-  $("#prompt-full-mode").onclick = () => { promptFieldMode = false; render(); };
+  $("#prompt-full-mode").onclick = () => { full.value = s.prompt; promptFieldMode = false; render(); };
   $("#prompt-fields-mode").onclick = () => { promptFieldMode = true; render(); };
   render();
 }
@@ -516,6 +568,9 @@ function detachMotionLinks(ids) {
   }
 }
 function renderProperties() {
+  const panel = $("#properties");
+  const priorScroll = panel.dataset.segment === segmentId ? panel.scrollTop : 0;
+  panel.dataset.segment = segmentId || "";
   const s = segment(),
     sc = scene();
   if (!s) {
@@ -582,10 +637,12 @@ function renderProperties() {
       )
         return;
       s[el.dataset.prop] = value;
-      updateMatchDuration();
+      if (el.dataset.prop === "duration" || el.dataset.prop === "trim_in") updateMatchDuration();
       changed(false);
-      renderTimeline();
-      renderPreview();
+      if (el.dataset.prop !== "prompt") {
+        renderTimeline();
+        renderPreview();
+      }
     };
     el.onchange = () => {
       if (el.type === "number") el.value = s[el.dataset.prop];
@@ -697,6 +754,7 @@ function renderProperties() {
     const aid = e.dataTransfer.getData("application/frameforge-asset");
     if (aid) addReference(aid);
   });
+  panel.scrollTop = priorScroll;
 }
 function showSegmentAudioTrim(aid, seg) {
   const a = state.assets[aid];
@@ -1345,28 +1403,26 @@ function modal(title, content, footer = "", eyebrow = "FRAMEFORGE") {
   if (!$("#modal").open) $("#modal").showModal();
 }
 function showPicker(shared) {
-  const ids = shared ? scene().refs : refIds();
-  modal(
-    shared ? "Add shared scene assets" : "Add segment references",
-    `<p class="hint">${shared ? "Shared assets count toward the limits of every segment in this scene." : "Up to 9 images, 3 video clips, and 3 audio clips, including shared assets."}</p><div class="ref-picker">${
-      Object.values(state.assets)
-        .map(
-          (a) =>
-            `<button data-pick="${a.id}" class="${ids.includes(a.id) ? "selected" : ""}">${assetCard(a, true)}</button>`,
-        )
-        .join("") || "<p>Import assets to add references.</p>"
-    }</div>`,
-    '<button id="picker-done" class="primary">Done</button>',
-  );
-  $$("[data-pick]").forEach(
-    (b) =>
-      (b.onclick = guard(() => {
-        addReference(b.dataset.pick, shared);
-        b.classList.add("selected");
-      })),
-  );
-  $("#picker-done").onclick = () =>
-    shared ? showScene() : $("#modal").close();
+  const pid=project.id, ids=shared?scene().refs:refIds();
+  modal(shared?'Add shared scene assets':'Add segment references',
+    '<select id="picker-scope" aria-label="Reference library"><option value="project">Current project</option><option value="shared">Shared library</option></select><input id="picker-search" placeholder="Search references"><div class="ref-picker" id="picker-items"></div><button id="picker-more" class="small" hidden>Show more</button>',
+    '<button id="picker-done" class="primary">Done</button>');
+  let items=[],request=0,timer;
+  const load=async(more=false)=>{
+    const ticket=++request;
+    const result=await api('/api/library/assets?'+new URLSearchParams({project_id:pid,scope:$("#picker-scope").value,search:$("#picker-search").value,offset:more?items.length:0,limit:60}));
+    if(ticket!==request || !$("#picker-items") || project.id!==pid)return;
+    items=more?[...items,...result.items]:result.items;
+    Object.assign(state.assets,Object.fromEntries(result.items.map(a=>[a.id,a])));
+    $("#picker-items").innerHTML=items.map(a=>`<button data-pick="${a.id}" class="${ids.includes(a.id)?'selected':''}">${assetCard(a,true)}</button>`).join('') || '<p>No matching references.</p>';
+    $("#picker-more").hidden=items.length>=result.total;
+    $$("[data-pick]").forEach(b=>b.onclick=guard(()=>{addReference(b.dataset.pick,shared);b.classList.add('selected')}));
+  };
+  $("#picker-scope").onchange=guard(()=>load());
+  $("#picker-search").oninput=()=>{++request;clearTimeout(timer);timer=setTimeout(guard(()=>load()),200)};
+  $("#picker-more").onclick=guard(()=>load(true));
+  $("#picker-done").onclick=()=>shared?showScene():$("#modal").close();
+  void guard(()=>load())();
 }
 function showScene() {
   const sc = scene();
@@ -1428,6 +1484,7 @@ function showScene() {
   };
 }
 async function showAsset(aid) {
+  await ensureAssets([aid]);
   const a = state.assets[aid];
   if (!a) return;
   const existingFolders = [...new Set(Object.values(state.assets).map(asset => asset.folder).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
@@ -1438,7 +1495,7 @@ async function showAsset(aid) {
       : `<${a.kind === "audio" ? "audio" : "video"} id="asset-player" controls src="${url(aid)}"></${a.kind === "audio" ? "audio" : "video"}>`;
   modal(
     a.name,
-    `${source}<div class="row"><label class="field"><span>Name</span><input id="asset-name" value="${esc(a.name)}"></label><div class="field"><label class="field-label" for="asset-folder-existing">Existing folder</label><select id="asset-folder-existing"><option value="" disabled ${a.folder ? '' : 'selected'}>Choose an existing folder…</option>${existingFolders.map(f=>`<option value="${esc(f)}" ${f===a.folder?'selected':''}>${esc(f)}</option>`).join('')}</select><label class="field-label" for="asset-folder">Folder / collection</label><input id="asset-folder" value="${esc(a.folder)}" placeholder="Type a new folder, e.g. Characters / Maya"></div></div><label class="field"><span>Tags, separated by commas</span><input id="asset-tags" value="${esc(a.tags.join(", "))}" placeholder="character, close-up, wardrobe"></label>${a.kind === "image" ? `<label class="field"><span>Image description</span><textarea id="asset-description" rows="6" placeholder="Describe this reference, or generate a description with your connected LLM…">${esc(a.description || "")}</textarea></label><button id="describe-image" class="small">✦ Describe image</button><p class="hint" id="describe-status" role="status">Uses the model configured in Scene Writer. It must support image input. Generated descriptions are saved automatically; edits use Save asset details.</p>` : ""}${a.kind === "audio" ? `${wave(a, true)}<div class="row"><label class="field"><span>Trim in (seconds)</span><input id="trim-start" type="number" min="0" max="${a.duration}" step="0.01" value="0"></label><label class="field"><span>Trim out (seconds)</span><input id="trim-end" type="number" min="0" max="${a.duration}" step="0.01" value="${a.duration}"></label></div><div class="row"><button id="preview-trim" class="small">▶ Preview selection</button><button id="trim-save" class="small">Save trimmed copy</button></div><p class="hint">Trimming makes a new asset and preserves the original recording.</p>` : ""}${a.kind === "video" ? `<div class="row"><button id="add-video-timeline" class="primary small">＋ Add to timeline</button><button id="use-main" class="small">Use as main video</button><button id="encode-latent" class="small">◇ Encode latents</button></div><p class="hint">Encoding uses your project's ${project.width} × ${project.height} resolution at 24 fps. ${a.latent ? "Latent available" + (a.latent.downloaded ? " locally and on ComfyUI." : " on ComfyUI.") : "Encode this video to continue its motion in a new segment."}</p>` : ""}<div class="row" style="margin-top:20px"><button id="detail-add-ref" class="small">＋ Add as reference</button><a href="${url(aid)}" download="${esc(a.name)}${esc(a.file.slice(a.file.lastIndexOf(".")))}">Download original ↗</a></div>`,
+    `${source}<div class="row"><label class="field"><span>Name</span><input id="asset-name" value="${esc(a.name)}"></label><div class="field"><label class="field-label" for="asset-folder-existing">Existing folder</label><select id="asset-folder-existing"><option value="" disabled ${a.folder ? '' : 'selected'}>Choose an existing folder…</option>${existingFolders.map(f=>`<option value="${esc(f)}" ${f===a.folder?'selected':''}>${esc(f)}</option>`).join('')}</select><label class="field-label" for="asset-folder">Folder / collection</label><input id="asset-folder" value="${esc(a.folder)}" placeholder="Type a new folder, e.g. Characters / Maya"></div></div><label class="field"><span>Tags, separated by commas</span><input id="asset-tags" value="${esc(a.tags.join(", "))}" placeholder="character, close-up, wardrobe"></label>${a.kind === "image" ? `<label class="field"><span>Image description</span><textarea id="asset-description" rows="6" placeholder="Describe this reference, or generate a description with your connected LLM…">${esc(a.description || "")}</textarea></label><button id="describe-image" class="small">✦ Describe image</button><button id="cancel-description" class="small" hidden>Cancel</button><p class="hint" id="describe-status" role="status">Uses the model configured in Scene Writer. It must support image input. Generated descriptions are saved automatically; edits use Save asset details.</p>` : ""}${a.kind === "audio" ? `${wave(a, true)}<div class="row"><label class="field"><span>Trim in (seconds)</span><input id="trim-start" type="number" min="0" max="${a.duration}" step="0.01" value="0"></label><label class="field"><span>Trim out (seconds)</span><input id="trim-end" type="number" min="0" max="${a.duration}" step="0.01" value="${a.duration}"></label></div><div class="row"><button id="preview-trim" class="small">▶ Preview selection</button><button id="trim-save" class="small">Save trimmed copy</button></div><p class="hint">Trimming makes a new asset and preserves the original recording.</p>` : ""}${a.kind === "video" ? `<div class="row"><button id="add-video-timeline" class="primary small">＋ Add to timeline</button><button id="use-main" class="small">Use as main video</button><button id="encode-latent" class="small">◇ Encode latents</button></div><p class="hint">Encoding uses your project's ${project.width} × ${project.height} resolution at 24 fps. ${a.latent ? "Latent available" + (a.latent.downloaded ? " locally and on ComfyUI." : " on ComfyUI.") : "Encode this video to continue its motion in a new segment."}</p>` : ""}<div class="row" style="margin-top:20px"><button id="detail-add-ref" class="small">＋ Add as reference</button><a href="${url(aid)}" download="${esc(a.name)}${esc(a.file.slice(a.file.lastIndexOf(".")))}">Download original ↗</a></div>`,
     '<button id="asset-save" class="primary">Save asset details</button>',
     "ASSET LIBRARY",
   );
@@ -1468,6 +1525,12 @@ async function showAsset(aid) {
     renderAll();
     $("#modal").close();
   });
+  const share=document.createElement('button');share.className='small';
+  share.textContent=a.shared?'Remove from Shared library':'Share across projects';
+  share.onclick=guard(async()=>{state.assets[aid]=await api('/api/assets/'+aid,{shared:!a.shared},'PATCH');libraryKey="";renderAssets();await showAsset(aid)});
+  const attach=document.createElement('button');attach.className='small';attach.textContent='Add to current project library';
+  attach.onclick=guard(async()=>{state.assets[aid]=await api('/api/assets/'+aid,{project_id:project.id},'PATCH');libraryKey="";renderAssets();toast('Added to this project library.');});
+  $(".modal-body",$("#modal")).append(share,attach);
   if (a.kind === "image") {
     const button = $("#describe-image"),
       field = $("#asset-description"),
@@ -1479,14 +1542,14 @@ async function showAsset(aid) {
       saveButton.disabled = true;
       status.textContent = "Describing image…";
       try {
-        const result = await api(`/api/assets/${aid}/describe`, {});
+        const result = await cancellableLLM(api,`/api/assets/${aid}/describe`,{},$("#cancel-description"));
         if (state.assets[aid])
           state.assets[aid].description = result.description;
         field.value = result.description;
         status.textContent =
           "Description saved. You can edit it and save asset details.";
       } catch (error) {
-        status.textContent = error.message;
+        status.textContent = error.name==="AbortError" ? "Cancelled. The previous description was kept. The remote model may finish in the background." : error.message;
       } finally {
         button.disabled = false;
         field.disabled = false;
@@ -1538,8 +1601,8 @@ async function showAsset(aid) {
           end: Number($("#trim-end").value),
           name: $("#asset-name").value + " · trimmed",
         });
-        state.assets[out.id] = out;
-        renderAssets();
+        state.assets[out.id] = await api("/api/assets/"+out.id,{project_id:project.id,shared:false},"PATCH");
+        libraryKey="";renderAssets();
         toast("Trimmed audio added to the library.");
         showAsset(out.id);
       } finally {
@@ -1674,12 +1737,14 @@ async function showSettings() {
   });
 }
 function jobsHTML() {
-  let jobs = [...state.jobs].reverse();
-  return `<div class="stat-grid"><div class="stat"><strong>${jobs.filter((j) => activeStatuses.includes(j.status)).length}</strong><span>Active & queued</span></div><div class="stat"><strong>${jobs.filter((j) => j.status === "completed").length}</strong><span>Completed</span></div><div class="stat"><strong>${connectionState?.stats?.devices?.[0] ? Math.round(connectionState.stats.devices[0].vram_free / 1024 ** 3) + " GB" : "—"}</strong><span>Free GPU memory</span></div></div>${connectionState?.stats?.devices?.[0] ? `<p class="hint">${esc(connectionState.stats.devices[0].name)}</p>` : ""}<div id="job-list">${jobs.map((j) => `<article class="job"><div class="row between"><span class="job-name">${esc(j.name)}${j.inference === "cloud" ? " · Cloud Add Guide" : ""}</span><span class="badge ${j.status}">${j.status}</span></div><div class="job-details">${esc(j.stage || "")} · ${j.started ? Math.round((j.finished || Date.now() / 1000) - j.started) + "s elapsed" : new Date(j.created * 1000).toLocaleTimeString()}${j.spec?.seed !== undefined ? "<br>Seed " + esc(j.spec.seed) : ""}${j.prompt_id ? "<br>Prompt " + esc(j.prompt_id) : ""}</div>${activeStatuses.includes(j.status) ? `<div class="progress"><div style="width:${j.progress ?? 3}%"></div></div>` : ""}${j.error ? `<div class="job-error">${esc(j.error)}</div>` : ""}<div class="row" style="margin-top:10px">${activeStatuses.includes(j.status) && j.kind !== "export" ? `<button data-cancel-job="${j.id}" class="small danger">Cancel job</button>` : ""}${j.download ? `<a href="${esc(j.download)}" download>Download export ↗</a>` : ""}${j.prompt_id ? `<a href="/api/jobs/${j.id}/graph" download class="subtle" style="font-size:10px">Workflow JSON</a>` : ""}${(j.results || []).map((aid) => `<button class="small" data-result="${aid}">Open ${state.assets[aid]?.kind || "asset"}</button>`).join("")}</div></article>`).join("") || '<div class="empty-assets"><b>Your queue is clear</b>Queue one shot or an entire scene.<br>Generations run one at a time to fit consumer hardware.</div>'}</div>`;
+  let jobs = [...new Map([...state.jobs,...historyItems].map(j=>[j.id,j])).values()].sort((a,b)=>b.created-a.created);
+  return `<div class="stat-grid"><div class="stat"><strong>${jobs.filter((j) => activeStatuses.includes(j.status)).length}</strong><span>Active & queued</span></div><div class="stat"><strong>${historyCompleted}</strong><span>Completed in project</span></div><div class="stat"><strong>${connectionState?.stats?.devices?.[0] ? Math.round(connectionState.stats.devices[0].vram_free / 1024 ** 3) + " GB" : "—"}</strong><span>Free GPU memory</span></div></div>${connectionState?.stats?.devices?.[0] ? `<p class="hint">${esc(connectionState.stats.devices[0].name)}</p>` : ""}<div id="job-list">${jobs.map((j) => `<article class="job"><div class="row between"><span class="job-name">${esc(j.name)}${j.inference === "cloud" ? " · Cloud Add Guide" : ""}</span><span class="badge ${j.status}">${j.status}</span></div><div class="job-details">${esc(j.stage || "")} · ${j.started ? Math.round((j.finished || Date.now() / 1000) - j.started) + "s elapsed" : new Date(j.created * 1000).toLocaleTimeString()}${j.spec?.seed !== undefined ? "<br>Seed " + esc(j.spec.seed) : ""}${j.prompt_id ? "<br>Prompt " + esc(j.prompt_id) : ""}</div>${activeStatuses.includes(j.status) ? `<div class="progress"><div style="width:${j.progress ?? 3}%"></div></div>` : ""}${j.error ? `<div class="job-error">${esc(j.error)}</div>` : ""}<div class="row" style="margin-top:10px">${activeStatuses.includes(j.status) && j.kind !== "export" ? `<button data-cancel-job="${j.id}" class="small danger">Cancel job</button>` : ""}${j.download ? `<a href="${esc(j.download)}" download>Download export ↗</a>` : ""}${j.prompt_id ? `<a href="/api/jobs/${j.id}/graph" download class="subtle" style="font-size:10px">Workflow JSON</a>` : ""}${(j.results || []).map((aid) => `<button class="small" data-result="${aid}">Open ${state.assets[aid]?.kind || "asset"}</button>`).join("")}</div></article>`).join("") || '<div class="empty-assets"><b>Your queue is clear</b>Queue one shot or an entire scene.<br>Generations run one at a time to fit consumer hardware.</div>'}</div>`;
 }
-function showJobs() {
+async function showJobs() {
+  historyItems=[];historyTotal=0;
+  await loadHistory();
   modal(
-    "Generation queue",
+    "Generation queue · " + project.name,
     jobsHTML(),
     '<button id="jobs-done" class="primary">Back to editor</button>',
     "LOCAL COMPUTE",
@@ -1688,7 +1753,21 @@ function showJobs() {
   bindJobs();
   $("#jobs-done").onclick = () => $("#modal").close();
 }
+async function loadHistory(more=false, preserve=false) {
+  const pid=project.id, request=++historyRequest;
+  const result=await api('/api/library/jobs?'+new URLSearchParams({project_id:pid,offset:more?historyItems.length:0,limit:30}));
+  if(pid!==project.id || request!==historyRequest)return;
+  historyItems=more?[...historyItems,...result.items]:preserve?[...new Map([...historyItems,...result.items].map(j=>[j.id,j])).values()].sort((a,b)=>b.created-a.created):result.items;
+  historyTotal=result.total;historyCompleted=result.completed;
+}
 function bindJobs() {
+  const list=$("#job-list");
+  if(historyItems.length<historyTotal){
+    const button=document.createElement('button');button.className='small';button.textContent='Load older project jobs';
+    button.onclick=guard(async()=>{button.disabled=true;await loadHistory(true);$(".modal-body",$("#modal")).innerHTML=jobsHTML();bindJobs()});
+    list.after(button);
+  }
+
   $$("[data-cancel-job]").forEach(
     (b) =>
       (b.onclick = guard(async () => {
@@ -1702,15 +1781,16 @@ function bindJobs() {
       })),
   );
   $$("[data-result]").forEach(
-    (b) => (b.onclick = () => showAsset(b.dataset.result)),
+    (b) => (b.onclick = guard(() => showAsset(b.dataset.result))),
   );
 }
-function showSpeech() {
+async function showSpeech() {
+  await ensureAssets([speechDraft.image,speechDraft.audio]);
   const images = Object.values(state.assets).filter((a) => a.kind === "image"),
     audios = Object.values(state.assets).filter((a) => a.kind === "audio");
   modal(
     "Speech studio",
-    `<p class="speech-intro">Start with <b>1–2 seconds of voice</b>, then generate the dialogue that follows. The reference prefix is removed from the finished sound and the tiny <b>32 × 32</b> driving video.</p><label class="field"><span>Output name</span><input id="speech-name" value="Dialogue ${state.jobs.filter((j) => j.kind === "speech").length + 1}"></label><div class="speech-row"><div class="speech-reference"><span class="eyebrow">01 / DRIVING IMAGE</span><select id="speech-image"><option value="">Choose an image…</option>${images.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select><div id="speech-image-preview"></div></div><div class="speech-reference"><span class="eyebrow">02 / VOICE PREFIX · 1–2 SECONDS</span><select id="speech-audio"><option value="">Choose an audio clip…</option>${audios.map((a) => `<option value="${a.id}">${esc(a.name)} · ${fmt(a.duration)}</option>`).join("")}</select><div id="speech-audio-preview"></div><button id="speech-trim" class="small">Trim reference ↗</button></div></div><label class="field" style="margin-top:20px"><span>03 / Performance & dialogue after the voice prefix</span><textarea id="speech-prompt" rows="4" placeholder='The same warm voice continues: "We have all the time in the world." A gentle pause, then a quiet laugh.'></textarea></label><div class="row"><label class="field"><span>Total generation length · seconds</span><input id="speech-duration" type="number" value="4" min="0.5" max="40" step="0.5"></label><div class="field"><label for="speech-seed">Seed</label><div class="seed-control"><input id="speech-seed" type="number" value="42" min="0" max="9007199254740991" step="1"><button id="randomize-speech-seed" type="button" class="small" title="Choose a new random seed" aria-label="Randomize speech seed">⚄ Randomize</button></div><label class="check"><input id="auto-speech-seed" type="checkbox" ${speechDraft.randomize_seed ? "checked" : ""}> Randomize each generation</label></div></div><div id="speech-note" class="callout success-box"></div><p class="hint">The supplied LTX workflow locks the reference audio at the start and generates the remaining audio. Set the total length longer than the reference. Both the voice prefix and extra frame-grid padding are trimmed from the output. Review the generated words and voice before adding them to a scene.</p>`,
+    `<p class="speech-intro">Start with <b>1–2 seconds of voice</b>, then generate the dialogue that follows. The reference prefix is removed from the finished sound and the tiny <b>32 × 32</b> driving video.</p><label class="field"><span>Output name</span><input id="speech-name" value="Dialogue ${state.jobs.filter((j) => j.kind === "speech").length + 1}"></label><select id="speech-library-scope" aria-label="Speech reference library"><option value="project">Current project</option><option value="shared">Shared library</option></select><input id="speech-library-search" placeholder="Search image and audio references"><button id="speech-library-more" class="small" hidden>Load more references</button><div class="speech-row"><div class="speech-reference"><span class="eyebrow">01 / DRIVING IMAGE</span><select id="speech-image"><option value="">Choose an image…</option>${images.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select><div id="speech-image-preview"></div></div><div class="speech-reference"><span class="eyebrow">02 / VOICE PREFIX · 1–2 SECONDS</span><select id="speech-audio"><option value="">Choose an audio clip…</option>${audios.map((a) => `<option value="${a.id}">${esc(a.name)} · ${fmt(a.duration)}</option>`).join("")}</select><div id="speech-audio-preview"></div><button id="speech-trim" class="small">Trim reference ↗</button></div></div><label class="field" style="margin-top:20px"><span>03 / Performance & dialogue after the voice prefix</span><textarea id="speech-prompt" rows="4" placeholder='The same warm voice continues: "We have all the time in the world." A gentle pause, then a quiet laugh.'></textarea></label><div class="row"><label class="field"><span>Total generation length · seconds</span><input id="speech-duration" type="number" value="4" min="0.5" max="40" step="0.5"></label><div class="field"><label for="speech-seed">Seed</label><div class="seed-control"><input id="speech-seed" type="number" value="42" min="0" max="9007199254740991" step="1"><button id="randomize-speech-seed" type="button" class="small" title="Choose a new random seed" aria-label="Randomize speech seed">⚄ Randomize</button></div><label class="check"><input id="auto-speech-seed" type="checkbox" ${speechDraft.randomize_seed ? "checked" : ""}> Randomize each generation</label></div></div><div id="speech-note" class="callout success-box"></div><p class="hint">The supplied LTX workflow locks the reference audio at the start and generates the remaining audio. Set the total length longer than the reference. Both the voice prefix and extra frame-grid padding are trimmed from the output. Review the generated words and voice before adding them to a scene.</p>`,
     '<button id="speech-generate" class="primary">✦ Queue speech</button>',
     "LTX 2.3 / VOICE CONTINUATION",
   );
@@ -1743,6 +1823,27 @@ function showSpeech() {
     el.addEventListener("input", () => (speechDraft[key] = el.value));
     el.addEventListener("change", () => (speechDraft[key] = el.value));
   }
+  let speechPages={image:[],audio:[]},speechRequest=0,speechTimer;
+  const loadSpeechRefs=async(more=false)=>{
+    const pid=project.id,ticket=++speechRequest;
+    const scope=$("#speech-library-scope").value,search=$("#speech-library-search").value;
+    const results=await Promise.all(['image','audio'].map(kind=>api('/api/library/assets?'+new URLSearchParams({project_id:pid,scope,search,kind,offset:more?speechPages[kind].length:0,limit:60}))));
+    if(ticket!==speechRequest || project.id!==pid || !$("#speech-library-scope"))return;
+    let remaining=false;
+    ['image','audio'].forEach((kind,index)=>{
+      const result=results[index],select=$("#speech-"+kind),selectedId=select.value;
+      speechPages[kind]=more?[...speechPages[kind],...result.items]:result.items;
+      Object.assign(state.assets,Object.fromEntries(result.items.map(a=>[a.id,a])));
+      const options=[...new Map([state.assets[selectedId],...speechPages[kind]].filter(Boolean).map(a=>[a.id,a])).values()];
+      select.innerHTML='<option value="">Choose a reference…</option>'+options.map(a=>`<option value="${a.id}">${esc(a.name)}</option>`).join('');select.value=selectedId;
+      remaining ||= speechPages[kind].length<result.total;
+    });
+    $("#speech-library-more").hidden=!remaining;
+  };
+  $("#speech-library-scope").onchange=guard(()=>loadSpeechRefs());
+  $("#speech-library-search").oninput=()=>{++speechRequest;clearTimeout(speechTimer);speechTimer=setTimeout(guard(()=>loadSpeechRefs()),200)};
+  $("#speech-library-more").onclick=guard(()=>loadSpeechRefs(true));
+  void guard(()=>loadSpeechRefs())();
   $("#speech-image").onchange();
   $("#speech-audio").onchange();
   $("#auto-speech-seed").onchange = (e) => {
@@ -1762,7 +1863,7 @@ function showSpeech() {
       seed: Number($("#speech-seed").value),
       randomize_seed: $("#auto-speech-seed").checked,
     };
-    await api("/api/speech", spec);
+    await api("/api/speech", {...spec,project_id:project.id});
     toast(
       "Speech continuation queued. The voice prefix will be trimmed automatically.",
     );
@@ -1802,7 +1903,7 @@ function showExport() {
           mode: b.dataset.export,
         });
         await refresh();
-        showJobs();
+        await showJobs();
       })),
   );
 }
@@ -1861,23 +1962,46 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const snap = await api("/api/state");
+    const response = await api(editorStateURL(state?.revision || ""));
+    let snap = response.unchanged ? state : response;
+    if (response.delta) {
+      snap = {...state, revision:response.revision, assets_revision:response.assets_revision};
+      for (const [collection, entries] of Object.entries(response.updates)) {
+        if (collection === "root") Object.assign(snap, entries);
+        else if (collection === "jobs") {
+          const jobs = new Map(state.jobs.map(j => [j.id,j]));
+          for (const [id,job] of Object.entries(entries)) jobs.set(id,job);
+          snap.jobs = [...jobs.values()].sort((a,b) => a.created-b.created);
+        } else snap[collection] = {...state[collection], ...entries};
+      }
+      for (const [collection,id] of response.deleted) {
+        if (collection === "root") delete snap[id];
+        else if (collection === "jobs") snap.jobs = snap.jobs.filter(j=>j.id!==id);
+        else { snap[collection] = {...snap[collection]}; delete snap[collection][id]; }
+      }
+    }
+    if (!response.unchanged && !response.delta) snap.assets={...state.assets,...snap.assets};
+    const assetsChanged = state?.assets_revision !== snap.assets_revision;
     const oldVersion = project?.version;
+    // A response can have been captured before a recovery save completed.
+    if (project && snap.projects[project.id]?.version < oldVersion) return;
     state = snap;
     if (
       project &&
       snap.projects[project.id] &&
       !dirty &&
       !saving &&
-      snap.projects[project.id].version !== oldVersion
+      snap.projects[project.id].version > oldVersion &&
+      !$("#properties").contains(document.activeElement)
     ) {
       project = clone(snap.projects[project.id]);
       savedProject = clone(project);
       renderAll();
     }
-    renderHeader();
-    renderAssets();
-    if (modalType === "jobs" && $("#modal").open) {
+    if (!response.unchanged) renderHeader();
+    if (assetsChanged) { renderAssets(); void guard(hydrateProjectAssets)(); }
+    if (!response.unchanged && modalType === "jobs" && $("#modal").open) {
+      await loadHistory(false,true);
       $(".modal-body", $("#modal")).innerHTML = jobsHTML();
       bindJobs();
     }
@@ -1900,10 +2024,10 @@ async function importFiles(files) {
       toast(`Importing ${file.name}…`);
       const form = new FormData();
       form.append("file", file);
-      const a = await api("/api/assets", form);
+      const a = await api("/api/assets?"+new URLSearchParams({project_id:project.id,shared:libraryScope==="shared"}), form);
       state.assets[a.id] = a;
       imported.push(a);
-      renderAssets();
+      libraryKey="";renderAssets();
     } catch (err) {
       toast(file.name + ": " + err.message, true);
     }
@@ -2130,8 +2254,11 @@ for (const selector of ["#import-btn", "#empty-import"])
   $(selector).onclick = () => $("#file-input").click();
 $("#asset-search").oninput = (e) => {
   search = e.target.value.toLowerCase();
-  renderAssets();
+  clearTimeout(assetSearchTimer);
+  ++libraryRequest;
+  assetSearchTimer=setTimeout(renderAssets,200);
 };
+$("#asset-scope").onchange = e => { libraryScope=e.target.value;folder="";renderAssets(); };
 $("#folder-filter").onchange = (e) => {
   folder = e.target.value;
   renderAssets();
@@ -2160,6 +2287,8 @@ function openSceneWriter(target = null) {
     importFiles,
     getProject: () => project,
     getAssets: () => state.assets,
+    ensureAssets,
+    cacheAssets: items => Object.assign(state.assets,Object.fromEntries(items.map(a=>[a.id,a]))),
     onApproved: async (result) => {
       project = clone(result.project);
       savedProject = clone(project);
@@ -2176,8 +2305,9 @@ function openSceneWriter(target = null) {
     },
   });
 }
-$("#speech-btn").onclick = showSpeech;
-$("#jobs-btn").onclick = showJobs;
+$("#speech-btn").onclick = guard(showSpeech);
+$("#image-studio-btn").onclick = guard(()=>showImageStudio({$,api,esc,modal,guard,toast,getProject:()=>project,cacheAssets:items=>Object.assign(state.assets,Object.fromEntries(items.map(a=>[a.id,a]))),showAsset,showCloudSetup,refresh}));
+$("#jobs-btn").onclick = guard(showJobs);
 $("#export-btn").onclick = showExport;
 $("#add-scene").onclick = () =>
   edit(() => {
@@ -2258,8 +2388,8 @@ $("#capture-btn").onclick = guard(async () => {
     time: $("#preview").currentTime,
     name: s.name + " · frame " + Math.round($("#preview").currentTime * 24),
   });
-  state.assets[a.id] = a;
-  renderAssets();
+  state.assets[a.id] = await api("/api/assets/"+a.id,{project_id:project.id,shared:false},"PATCH");
+  libraryKey="";renderAssets();
   toast("Frame saved as an image reference.");
 });
 function timelineRangeState() {
@@ -2374,7 +2504,7 @@ $("#manage-projects").onclick = () => {
   });
   $("#project-import").onclick = () => $("#project-file").click();
   const switchTo = async (pid) => {
-    state = await api("/api/state");
+    state = await api(editorStateURL());
     project = clone(state.projects[pid] || Object.values(state.projects)[0]);
     savedProject = clone(project);
     sceneId = project.scenes[0]?.id;
@@ -2446,14 +2576,16 @@ window.addEventListener("keydown", (e) => {
     historyStep(e.shiftKey);
   }
 });
+window.addEventListener("pagehide", protectLocalRecovery);
 window.addEventListener("beforeunload", (e) => {
+  protectLocalRecovery();
   if (dirty || saving) {
     e.preventDefault();
     e.returnValue = "";
   }
 });
 await guard(async () => {
-  state = await api("/api/state");
+  state = await api(editorStateURL());
   const pid = localStorage.getItem("frameforge-project");
   project = clone(state.projects[pid] || Object.values(state.projects)[0]);
   savedProject = clone(project);

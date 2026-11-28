@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Frameforge · Local video studio</title>
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-    <link rel="stylesheet" href="/static/style.css?v=pika-turbo-1" />
+    <link rel="stylesheet" href="/static/style.css?v=image-size-20261127" />
   </head>
   <body>
     <header class="appbar">
@@ -37,7 +37,7 @@
       <div class="tabs">
         <button class="active" id="edit-tab">▤ &nbsp; Editor</button
         ><button id="scene-writer-btn">✎ &nbsp; Scene writer</button
-        ><button id="set-studio-btn" onclick="location.href='/static/set-studio.html'">▧ &nbsp; Set Studio</button><button id="speech-btn">≋ &nbsp; Speech studio</button
+        ><button id="set-studio-btn" onclick="location.href='/static/set-studio.html'">▧ &nbsp; Set Studio</button><button id="image-studio-btn">▧ &nbsp; Image Studio</button><button id="speech-btn">≋ &nbsp; Speech studio</button
         ><button id="jobs-btn">
           ☷ &nbsp; Generation queue
           <span class="count" id="jobs-count">0</span>
@@ -59,6 +59,7 @@
             aria-label="Search assets"
           />
         </div>
+        <select id="asset-scope" aria-label="Asset library scope"><option value="project">Current project</option><option value="shared">Shared library</option></select>
         <div class="asset-filters" id="asset-filters">
           <button class="active" data-kind="all">All</button
           ><button data-kind="image">Images</button
@@ -211,6 +212,6 @@
     />
     <dialog id="modal"><div id="modal-content"></div></dialog>
     <div id="toasts" role="status" aria-live="polite"></div>
-    <script type="module" src="/static/app.js?v=pika-turbo-1"></script>
+    <script type="module" src="/static/app.js?v=image-size-20261127"></script>
   </body>
 </html>

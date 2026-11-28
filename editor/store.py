@@ -1,11 +1,15 @@
 import copy
 import json
 import os
+import sqlite3
+import weakref
+from collections import deque
 import threading
 import time
 import uuid
 from pathlib import Path
 from .workflows import DEFAULT_MODELS
+from . import library
 
 
 def uid():
@@ -166,7 +170,22 @@ class Store:
             (self.root/f).mkdir(exist_ok=True)
         self.lock = threading.RLock()
         self.file = self.root/'library.json'
-        if self.file.exists():
+        self.db = sqlite3.connect(self.root/'library.sqlite3', check_same_thread=False)
+        self._close_db = weakref.finalize(self, self.db.close)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('CREATE TABLE IF NOT EXISTS records (collection TEXT, key TEXT, value TEXT, PRIMARY KEY(collection,key))')
+        self._records = {(c,k):v for c,k,v in self.db.execute('SELECT collection,key,value FROM records')}
+        self.changes = deque(maxlen=128)
+        self.revision = uuid.uuid4().hex
+        self.assets_revision = uuid.uuid4().hex
+        if self._records:
+            self.data = dict(projects={}, assets={}, jobs=[])
+            for (collection,key),value in self._records.items():
+                if collection == 'root': self.data[key] = json.loads(value)
+                elif collection == 'jobs': self.data['jobs'].append(json.loads(value))
+                else: self.data.setdefault(collection,{})[key] = json.loads(value)
+            self.data['jobs'].sort(key=lambda j:j.get('created',0))
+        elif self.file.exists():
             self.data = json.loads(self.file.read_text())
         else:
             p = project()
@@ -176,6 +195,7 @@ class Store:
             if migrate_writer_references(p):
                 p['version']+=1
         self.data.setdefault('saved_projects', copy.deepcopy(self.data['projects']))
+        library.migrate(self.data)
         # Never re-submit a prompt after a crash. Resume history monitoring if possible.
         for j in self.data['jobs']:
             if j['status'] in ('preparing','running','cancelling','submitting'):
@@ -186,11 +206,71 @@ class Store:
                     j['error'] = 'Editor stopped during preparation/submission. Check ComfyUI history before retrying.'
         self.save()
 
-    def save(self):
+    def save(self, records=None):
+        """Commit changed records atomically; keep legacy JSON as a migration backup."""
         with self.lock:
-            tmp = self.file.with_suffix('.tmp')
-            tmp.write_text(json.dumps(self.data, indent=2))
-            os.replace(tmp, self.file)
+            if records is None:
+                values = {(c,k):v for c in ('projects','saved_projects','assets') for k,v in self.data.get(c,{}).items()}
+                values.update({('jobs',j['id']):j for j in self.data['jobs']})
+                values.update({('root',k):v for k,v in self.data.items() if k not in ('projects','saved_projects','assets','jobs')})
+                deleted = self._records.keys() - values.keys()
+            else:
+                values = records
+                deleted = set()
+            changed = {key:json.dumps(value,separators=(',',':')) for key,value in values.items()}
+            changed = {key:value for key,value in changed.items() if self._records.get(key)!=value}
+            if not changed and not deleted: return
+            with self.db:
+                self.db.executemany('DELETE FROM records WHERE collection=? AND key=?',deleted)
+                self.db.executemany('INSERT OR REPLACE INTO records VALUES (?,?,?)',[(c,k,v) for (c,k),v in changed.items()])
+            for key in deleted: self._records.pop(key,None)
+            self._records.update(changed)
+            previous = self.revision
+            self.revision = uuid.uuid4().hex
+            self.changes.append((previous, set(changed)|set(deleted)))
+            if any(c=='assets' for c,k in set(changed)|set(deleted)):
+                self.assets_revision = uuid.uuid4().hex
+
+    @staticmethod
+    def job_summary(job):
+        return {**{k:v for k,v in job.items() if k not in ('spec','models','context','latent','guide_source')},
+                'spec':{'seed':job.get('spec',{}).get('seed')}}
+
+    def browser_state(self, since='', project_id=None):
+        with self.lock:
+            if since == self.revision: return {'unchanged':True}
+            changes = list(self.changes)
+            start = next((i for i,(revision,_) in enumerate(changes) if revision==since),None)
+            if start is None:
+                result = {k:v for k,v in self.data.items() if k!='jobs'}
+                result['jobs'] = [self.job_summary(j) for j in self.data['jobs']]
+            else:
+                keys = set().union(*(keys for _,keys in changes[start:]))
+                result = {'delta':True,'updates':{},'deleted':[]}
+                jobs = {j['id']:j for j in self.data['jobs']} if any(c=='jobs' for c,k in keys) else {}
+                for collection,key in keys:
+                    source = self.data if collection=='root' else jobs if collection=='jobs' else self.data.get(collection,{})
+                    if key not in source:
+                        result['deleted'].append([collection,key])
+                    else:
+                        value = self.job_summary(source[key]) if collection=='jobs' else source[key]
+                        result['updates'].setdefault(collection,{})[key] = value
+            if project_id is not None:
+                needed=library.project_assets(self.data['projects'].get(project_id,{}),include_takes=False)
+                if result.get('delta'):
+                    updates=result['updates']
+                    updates['assets']={aid:a for aid,a in updates.get('assets',{}).items() if aid in needed}
+                    for jid,j in list(updates.get('jobs',{}).items()):
+                        if j['status'] not in library.ACTIVE:
+                            del updates['jobs'][jid]
+                            result['deleted'].append(['jobs',jid])
+                    # A new main take/reference may already exist without an asset update.
+                    if project_id in updates.get('projects',{}):
+                        updates['assets'].update({aid:self.data['assets'][aid] for aid in needed if aid in self.data['assets']})
+                else:
+                    result['assets']={aid:a for aid,a in self.data['assets'].items() if aid in needed}
+                    result['jobs']=[self.job_summary(j) for j in self.data['jobs'] if j['status'] in library.ACTIVE]
+            return copy.deepcopy({**result,'revision':self.revision,'assets_revision':self.assets_revision})
 
     def snapshot(self):
         with self.lock:
@@ -206,5 +286,11 @@ class Store:
         with self.lock:
             j = next(j for j in self.data['jobs'] if j['id']==jid)
             j.update(fields, updated=time.time())
-            self.save()
+            records={('jobs',jid):j}
+            for aid in fields.get('results',[]):
+                if aid in self.data['assets']:
+                    library.attach(self.data['assets'][aid],j.get('project_id'))
+                    if not j.get('project_id'): self.data['assets'][aid]['shared']=True
+                    records['assets',aid]=self.data['assets'][aid]
+            self.save(records)
             return copy.deepcopy(j)

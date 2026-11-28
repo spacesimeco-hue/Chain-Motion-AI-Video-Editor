@@ -63,12 +63,13 @@ class JobRunner:
         self.thread.start()
 
     def cancelled(self, jid):
-        return next(j['status'] for j in self.store.snapshot()['jobs'] if j['id']==jid) in ('cancelled','cancelling')
+        with self.store.lock:
+            return next(j['status'] for j in self.store.data['jobs'] if j['id']==jid) in ('cancelled','cancelling')
 
     def loop(self):
         while not self.stop.is_set():
-            jobs = self.store.snapshot()['jobs']
-            j = next((j for j in jobs if j['status'] in ('queued','recovering')), None)
+            with self.store.lock:
+                j = copy.deepcopy(next((j for j in self.store.data['jobs'] if j['status'] in ('queued','recovering')), None))
             if not j:
                 self.stop.wait(0.5)
                 continue
@@ -150,7 +151,7 @@ class JobRunner:
                         if not isinstance(item, dict) or not item.get('filename'):
                             continue
                         ext = item['filename'].rsplit('.',1)[-1].lower()
-                        if ext not in (('png','jpg','jpeg','webp') if j['kind']=='set-image' else ('mp4','webm','mov','wav','flac','mp3','ogg')):
+                        if ext not in (('png','jpg','jpeg','webp') if j['kind'] in ('set-image','image') else ('mp4','webm','mov','wav','flac','mp3','ogg')):
                             continue
                         target = s.root/'assets'/f'{uid()}.{ext}'
                         c.download({k:item[k] for k in ('filename','subfolder','type') if k in item}, target)
@@ -210,7 +211,7 @@ class JobRunner:
                             a['latent'] = copy.deepcopy(latent)
                     s.save()
             if j['kind'] != 'encode' and not results:
-                raise ValueError('ComfyUI finished but returned no downloadable video or audio. Check history and the saved graph.')
+                raise ValueError('ComfyUI finished but returned no downloadable '+('image' if j['kind'] in ('image','set-image') else 'video or audio')+'. Check history and the saved graph.')
             if j['kind']=='segment':
                 with s.lock:
                     p = s.data['projects'].get(j['project_id'])
@@ -304,6 +305,18 @@ class JobRunner:
         spec = j['spec']
         prefix = 'frameforge/'+j['id']
         schema = c.request('/object_info', timeout=90)
+        if j['kind']=='image':
+            from .image_studio import graph as image_graph
+            graph=image_graph(spec,['preflight.png']*len(spec['refs']),prefix)
+            if j.get('inference')=='cloud':
+                from .cloud import validate_cloud_graph
+                validate_cloud_graph(graph,schema,c)
+            else: validate_graph(graph,schema)
+            images=[]
+            for aid in spec['refs']:
+                if self.cancelled(j['id']):raise ValueError('Cancelled')
+                images.append(c.upload(s.asset_path(snap['assets'][aid])))
+            return image_graph(spec,images,prefix),None
         if j['kind']=='set-image':
             from .set_image import image_graph
             ids=[spec['image_id']]+spec['refs']

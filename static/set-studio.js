@@ -10,7 +10,7 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-const api=async(path,body,method='POST')=>{const r=await fetch(path,{method:body===undefined?'GET':method,headers:body instanceof FormData?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body)});if(!r.ok){let e=await r.json();throw Error(e.detail||r.statusText)}return r.json()};
+const api=async(path,body,method='POST',options={})=>{const r=await fetch(path,{signal:options.signal,method:body===undefined?'GET':method,headers:{...(body instanceof FormData?{}:{'Content-Type':'application/json'}),...options.headers},body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body)});if(!r.ok){let e=await r.json();throw Error(e.detail||r.statusText)}return r.json()};
 const status=s=>$('#set-status').textContent=s;
 const guard=fn=>async(...args)=>{try{await fn(...args)}catch(e){console.error(e);status(e.message)}};
 let library={sets:[],splats:[]}, doc={id:uid(),name:'Untitled set',objects:[],background:'#20252b',version:0}, selected=null, dirty=false, undo=[],previewCamera=null, loading=0, rendering=false;

@@ -1,3 +1,4 @@
+import {cancellableLLM} from './llm-request.js';
 const drafts = new Map();
 
 export async function showSceneWriter(ctx) {
@@ -44,6 +45,8 @@ export async function showSceneWriter(ctx) {
       );
     } catch {}
   };
+  if(ctx.ensureAssets) await ctx.ensureAssets(d.refs);
+  let imageItems=[],imageTotal=0,imageRequest=0,imageTimer;
   const config = await api("/api/scene-writer/config");
   modal(
     target ? "Scene writer · " + target.name : "Scene writer",
@@ -63,14 +66,14 @@ export async function showSceneWriter(ctx) {
     <label class="field"><span>${target ? "What happens in this segment?" : "What happens in this scene?"}</span><textarea id="writer-request" rows="4" placeholder="Describe the action, characters, mood, and dialogue. Ask for a shot count if you want more than 1–4 shots.">${esc(d.request)}</textarea></label>
     <div class="section-heading"><h3>Reference images <span id="writer-ref-count"></span></h3><button id="writer-import" class="small">＋ Import images</button></div>
     <input id="writer-files" type="file" accept="image/*" multiple hidden>
-    <div id="writer-images" class="writer-images"></div>
+    <select id="writer-library-scope" aria-label="Image library"><option value="project">Current project</option><option value="shared">Shared library</option></select><input id="writer-library-search" placeholder="Search reference images"><div id="writer-images" class="writer-images"></div><button id="writer-library-more" class="small" hidden>Show more images</button>
     <p class="hint">${target ? "Up to 9 images, used to replace this segment’s image references on approval. Shared scene references still apply." : "Up to 9 images, copied to each segment and individually editable after approval."}</p>
     <details><summary>Character sheet and continuity</summary>
       <label class="field"><span>Character sheet · optional</span><textarea id="writer-character-sheet" rows="3">${esc(d.character_sheet)}</textarea></label>
       <label class="field"><span>Carryover from an earlier scene · optional</span><textarea id="writer-carryover" rows="3">${esc(d.carryover)}</textarea></label>
       <button id="writer-use-carryover" class="small">Use last scene’s continuity</button>
     </details>
-    <button id="writer-generate" class="primary">${d.running ? "Writing script…" : "✦ Write script candidate"}</button>
+    <button id="writer-generate" class="primary">${d.running ? "Writing script…" : "✦ Write script candidate"}</button><button id="writer-cancel" class="small" hidden>Cancel</button>
     <p id="writer-status" role="status" class="hint">${d.running ? "Waiting for the language model. You can close this panel and reopen it." : "No timeline changes happen until you approve a script."}</p>
     <label class="field"><span>Script candidate · edit or paste a SceneCreator script</span><textarea id="writer-script" rows="12" spellcheck="false">${esc(d.script)}</textarea></label>
     <button id="writer-validate" class="small">Check required sections & preview</button>
@@ -208,7 +211,7 @@ export async function showSceneWriter(ctx) {
     d.refs = d.refs.filter((aid) => assets[aid]?.kind === "image");
     $("#writer-ref-count").textContent = `${d.refs.length}/9`;
     $("#writer-images").innerHTML =
-      Object.values(assets)
+      [...new Map([...d.refs.map(id=>assets[id]).filter(Boolean),...imageItems].map(a=>[a.id,a])).values()]
         .filter((a) => a.kind === "image")
         .map(
           (a) =>
@@ -231,7 +234,18 @@ export async function showSceneWriter(ctx) {
       };
     });
   }
-  renderImages();
+  async function loadImages(more=false){
+    const ticket=++imageRequest;
+    const result=await api('/api/library/assets?'+new URLSearchParams({project_id:pid,scope:$("#writer-library-scope").value,search:$("#writer-library-search").value,kind:'image',offset:more?imageItems.length:0,limit:60}));
+    if(!live() || ticket!==imageRequest)return;
+    imageItems=more?[...imageItems,...result.items]:result.items;imageTotal=result.total;
+    ctx.cacheAssets?.(result.items);renderImages();
+    $("#writer-library-more").hidden=imageItems.length>=imageTotal;
+  }
+  $("#writer-library-scope").onchange=handle(()=>loadImages());
+  $("#writer-library-search").oninput=()=>{++imageRequest;clearTimeout(imageTimer);imageTimer=setTimeout(handle(()=>loadImages()),200)};
+  $("#writer-library-more").onclick=handle(()=>loadImages(true));
+  await loadImages();
   $("#writer-import").onclick = () => $("#writer-files").click();
   $("#writer-files").onchange = handle(async (e) => {
     const files = [...e.target.files];
@@ -305,7 +319,7 @@ export async function showSceneWriter(ctx) {
     invalidate();
     scriptInput.disabled = true;
     try {
-      const result = await api("/api/scene-writer/generate", request);
+      const result = await cancellableLLM(api,"/api/scene-writer/generate",request,$("#writer-cancel"));
       d.script = result.script;
       d.refs = result.refs;
       persist();
@@ -322,6 +336,9 @@ export async function showSceneWriter(ctx) {
         toast(
           "Scene script candidate is ready. Reopen Scene writer to review it.",
         );
+    } catch(error) {
+      if(error.name!=="AbortError")throw error;
+      if(live())setStatus("Cancelled. The existing candidate was kept. The remote model may finish in the background.");
     } finally {
       d.running = false;
       persist();

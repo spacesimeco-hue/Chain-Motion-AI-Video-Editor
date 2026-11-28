@@ -1,4 +1,5 @@
 from .store import ordered_references
+import hashlib
 import copy
 import json
 import mimetypes
@@ -16,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .store import Store, project, uid, check_project, encode_spec, segment_context, segment
 from .comfy import Comfy, JobRunner
 from .workflows import DEFAULT_MODELS, PIKA_MODELS, PIKA_STEPS
-from . import media, scene_writer, cloud
+from . import media, scene_writer, cloud, library, llm_requests, image_studio
 from .hosting import is_local
 from .store import generation_order
 
@@ -39,15 +40,23 @@ async def local_only(request: Request, call_next):
         origin = request.headers.get('origin')
         if origin and origin != str(request.base_url).rstrip('/'):
             return JSONResponse({'detail':'Cross-origin writes are not allowed.'},status_code=403)
-    response = await call_next(request)
+    token=None
+    if request.headers.get('X-LLM-Request'):
+        try: token=llm_requests.current.set(llm_requests.event_for(request.headers['X-LLM-Request']))
+        except ValueError as error: return JSONResponse({'detail':str(error)},status_code=400)
+    try: response = await call_next(request)
+    finally:
+        if token is not None: llm_requests.current.reset(token)
     response.headers['X-Content-Type-Options'] = 'nosniff'
+    if request.url.path == '/' or request.url.path.endswith(('.js','.css','.html')):
+        response.headers['Cache-Control'] = 'no-cache'
     return response
 
 
 def add_asset(path, name, source='imported'):
     ext = path.suffix.lower()
     kind = 'image' if ext in ('.png','.jpg','.jpeg','.webp','.bmp') else 'audio' if ext in ('.wav','.mp3','.flac','.ogg','.m4a','.aac') else 'video'
-    a = dict(id=uid(),name=name,kind=kind,file=str(path.relative_to(store.root)),source=source,tags=[],folder='',created=time.time())
+    a = dict(id=uid(),name=name,kind=kind,file=str(path.relative_to(store.root)),source=source,tags=[],folder='',created=time.time(),project_ids=[],shared=(source!='generated'))
     if kind in ('video','audio'):
         a.update(media.probe(path))
         if not a['duration']:
@@ -99,9 +108,22 @@ async def hosting_update(body:dict):
     return await hosting.change(body.get('lan'))
 
 
+@app.post('/api/llm/cancel')
+def cancel_llm(body:dict):
+    llm_requests.cancel(str(body.get('request_id','')))
+    return {'cancelled':True}
+
+
 @app.get('/api/state')
-def state():
-    snap = store.snapshot()
+def state(since:str='', compact:bool=False, project_id:str|None=None):
+    if compact:
+        snap = store.browser_state(since,project_id)
+        if snap.get('unchanged'): return snap
+    else:
+        with store.lock:
+            snap = store.snapshot()
+            snap['revision'] = store.revision
+            snap['assets_revision'] = store.assets_revision
     try:
         media.ffmpeg()
         snap['media_available'] = True
@@ -295,6 +317,10 @@ def delete_project(pid:str):
         if pid not in store.data['projects']:raise HTTPException(404,'Project not found')
         del store.data['projects'][pid]
         store.data.setdefault('saved_projects',{}).pop(pid,None)
+        for asset in store.data['assets'].values():
+            if pid in asset.get('project_ids',[]):
+                asset['project_ids']=[owner for owner in asset['project_ids'] if owner!=pid]
+                if not any(owner in store.data['projects'] for owner in asset['project_ids']): asset['shared']=True
         if not store.data['projects']:
             p=project();store.data['projects'][p['id']]=p
             store.data['saved_projects'][p['id']]=copy.deepcopy(p)
@@ -315,7 +341,12 @@ def save_project(pid:str, body:dict):
         check_project(body,store.data['assets'])
         body['version'] += 1
         store.data['projects'][pid] = body
-        store.save()
+        records={('projects',pid):body}
+        for aid in library.project_assets(body):
+            asset=store.data['assets'].get(aid)
+            if asset and pid not in asset.get('project_ids',[]):
+                library.attach(asset,pid);records['assets',aid]=asset
+        store.save(records)
     return body
 
 
@@ -332,6 +363,9 @@ def commit_project(pid:str, body:dict):
             if not name:raise ValueError('Enter a name for the saved copy.')
             saved.update(id=uid(),name=name,version=0)
             store.data['projects'][saved['id']]=copy.deepcopy(saved)
+            used=library.project_assets(saved)
+            for asset in store.data['assets'].values():
+                if pid in asset.get('project_ids',[]) or asset['id'] in used: library.attach(asset,saved['id'])
         store.data.setdefault('saved_projects',{})[saved['id']]=copy.deepcopy(saved)
         store.save()
         return saved
@@ -406,8 +440,39 @@ def capabilities(url:str|None=None):
     return dict(nodes=list(schema),models=models)
 
 
+upload_lock = threading.Lock()
+
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+@app.get('/api/library/assets')
+def library_assets(project_id:str, scope:str='project', search:str='', kind:str='all', folder:str='', offset:int=0, limit:int=60):
+    with store.lock:
+        return library.assets_page(store.data,project_id,scope,search,kind,folder,max(0,offset),max(1,min(limit,100)))
+
+
+@app.post('/api/library/resolve')
+def resolve_assets(body:dict):
+    ids=body.get('ids',[])
+    if not isinstance(ids,list) or len(ids)>500 or any(not isinstance(a,str) for a in ids): raise ValueError('Request up to 500 asset IDs')
+    with store.lock:
+        return {aid:copy.deepcopy(store.data['assets'][aid]) for aid in ids if aid in store.data['assets']}
+
+
+@app.get('/api/library/jobs')
+def library_jobs(project_id:str, offset:int=0, limit:int=30, kind:str=''):
+    with store.lock:
+        if project_id not in store.data['projects']: raise HTTPException(404,'Project not found')
+        jobs=[j for j in reversed(store.data['jobs']) if j.get('project_id')==project_id and (not kind or j['kind']==kind)]
+        start=max(0,offset);count=max(1,min(limit,100))
+        return dict(items=[store.job_summary(j) for j in jobs[start:start+count]],total=len(jobs),completed=sum(j['status']=='completed' for j in jobs),offset=start)
+
+
 @app.post('/api/assets')
-def import_asset(file:UploadFile=File(...)):
+def import_asset(file:UploadFile=File(...), project_id:str='', shared:bool=False):
+    if project_id and project_id not in store.data['projects']: raise HTTPException(404,'Project not found')
     ext = Path(file.filename or '').suffix.lower()
     if ext not in ('.png','.jpg','.jpeg','.webp','.bmp','.mp4','.mov','.webm','.mkv','.avi','.wav','.mp3','.flac','.ogg','.m4a','.aac'):
         raise ValueError('Unsupported media type. Import an image, video or audio file.')
@@ -415,7 +480,35 @@ def import_asset(file:UploadFile=File(...)):
     try:
         with path.open('wb') as out:
             shutil.copyfileobj(file.file,out,1024*1024)
-        return add_asset(path,Path(file.filename).stem)
+        digest = file_digest(path)
+        # Serialize duplicate checks across simultaneous uploads; media probing stays
+        # outside the store lock so editing and telemetry can proceed.
+        with upload_lock:
+            size = path.stat().st_size
+            with store.lock:
+                candidates = [(a['id'],store.asset_path(a),a.get('sha256')) for a in store.data['assets'].values()]
+            for aid,existing,known in candidates:
+                if not existing.is_file() or existing.stat().st_size != size: continue
+                actual = known or file_digest(existing)
+                with store.lock:
+                    asset = store.data['assets'].get(aid)
+                    if not asset: continue
+                    asset['sha256'] = actual
+                    if actual == digest:
+                        library.attach(asset,project_id)
+                        if shared: asset['shared']=True
+                        asset['last_used'] = time.time()
+                        store.save({('assets',aid):asset})
+                        path.unlink(missing_ok=True)
+                        return copy.deepcopy(asset)
+            asset = add_asset(path,Path(file.filename).stem)
+            with store.lock:
+                asset['sha256'] = digest
+                library.attach(asset,project_id)
+                asset['shared'] = shared or not project_id
+                asset['last_used'] = time.time()
+                store.save({('assets',asset['id']):asset})
+            return asset
     except Exception:
         path.unlink(missing_ok=True)
         raise
@@ -427,6 +520,12 @@ def edit_asset(aid:str,body:dict):
         a = store.data['assets'].get(aid)
         if not a:
             raise HTTPException(404,'Asset not found')
+        if 'shared' in body:
+            if not isinstance(body['shared'],bool): raise ValueError('Shared must be true or false')
+            a['shared']=body['shared']
+        if body.get('project_id'):
+            if body['project_id'] not in store.data['projects']: raise ValueError('Project not found')
+            library.attach(a,body['project_id'])
         for key in ('name','folder','tags','description'):
             if key in body:
                 if key=='tags' and (not isinstance(body[key],list) or any(not isinstance(x,str) for x in body[key])):
@@ -446,6 +545,7 @@ def describe_asset(aid:str):
     with store.lock:
         current=store.data['assets'].get(aid)
         if not current:raise HTTPException(404,'Asset no longer exists')
+        llm_requests.check()
         current['description']=description
         store.save()
     return {'description':description}
@@ -487,6 +587,37 @@ def job_record(kind,name,spec,snap,**extras):
     if kind=='segment' and spec.get('turbo'):models.update(PIKA_MODELS)
     return dict(id=uid(),kind=kind,name=name,spec=copy.deepcopy(spec),status='queued',stage='Queued locally',progress=None,created=time.time(),
                 inference=snap['settings'].get('inference','local'),comfy_url=snap['settings']['comfy_url'],models=models,**extras)
+
+
+@app.get('/api/image-studio/models')
+def image_models():
+    return {key:{'name':value['name'],'max_refs':value['max_refs']} for key,value in image_studio.MODELS.items()}
+
+
+@app.post('/api/image-studio/rewrite')
+def image_rewrite(body:dict):
+    with store.lock: spec=image_studio.specification(body,store.data['assets'])
+    return image_studio.rewrite(scene_writer.read_config(store.root),spec,store)
+
+
+@app.post('/api/image-studio/queue')
+def queue_image(body:dict):
+    with store.lock:
+        pid=body.get('project_id')
+        if pid not in store.data['projects']:raise ValueError('Choose an existing project.')
+        spec=image_studio.specification(body,store.data['assets'])
+        target=body.get('inference','local')
+        if target not in ('local','cloud'):raise ValueError('Choose local or cloud inference.')
+        settings=copy.deepcopy(store.data['settings']);settings['inference']=target
+        if target=='cloud':
+            cloud.CloudComfy(store.root);settings['comfy_url']=cloud.CLOUD_URL
+        name=str(body.get('name') or image_studio.MODELS[spec['model']]['name']+' image')[:200]
+        job=job_record('image',name,spec,{'settings':settings},project_id=pid,workflow='image-studio-'+spec['model'])
+        records={('jobs',job['id']):job}
+        for aid in spec['refs']:
+            library.attach(store.data['assets'][aid],pid);records['assets',aid]=store.data['assets'][aid]
+        store.data['jobs'].append(job);store.save(records)
+        return job
 
 
 @app.post('/api/queue')
@@ -602,7 +733,7 @@ def speech(body:dict):
     body['seed']=secrets.randbelow(2**53) if body.get('randomize_seed') else int(body.get('seed',42))
     if not 0<=body['seed']<=2**53-1:
         raise ValueError('Seed must be a nonnegative safe integer.')
-    j=job_record('speech',body.get('name','Dialogue'),body,snap)
+    j=job_record('speech',body.get('name','Dialogue'),body,snap,project_id=body.get('project_id'))
     with store.lock:
         store.data['jobs'].append(j)
         store.save()
@@ -651,7 +782,7 @@ def export(body:dict):
     snap=store.snapshot()
     p=snap['projects'][body['project_id']]
     eid=uid()
-    task=dict(id=eid,kind='export',name='Export · '+p['name'],status='running',stage='Normalizing and sequencing clips',created=time.time(),progress=None)
+    task=dict(id=eid,project_id=p['id'],kind='export',name='Export · '+p['name'],status='running',stage='Normalizing and sequencing clips',created=time.time(),progress=None)
     with store.lock:
         store.data['jobs'].append(task)
         store.save()

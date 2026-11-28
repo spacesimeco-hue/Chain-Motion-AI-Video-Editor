@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 import requests
+from . import llm_requests
 from PIL import Image, ImageOps
 
 PROMPT = Path(__file__).resolve().parent.parent/'prompts'/'SceneCreator.txt'
@@ -193,7 +194,7 @@ def generate(config,body,store):
     headers={'Content-Type':'application/json'}
     if config.get('api_key'):headers['Authorization']='Bearer '+config['api_key']
     try:
-        response=requests.post(endpoint,json=payload,headers=headers,timeout=(10,900),allow_redirects=False)
+        response=llm_requests.post(endpoint,json=payload,headers=headers,timeout=(10,900),allow_redirects=False)
     except requests.Timeout as e:raise ValueError('The language model timed out. The timeline was not changed; retry or use a shorter scene request.') from e
     except requests.RequestException as e:raise ValueError('Cannot connect to the language-model endpoint. Check its address and availability.') from e
     if response.status_code in (401,403):raise ValueError('The language-model endpoint rejected authentication. Check its API key and model permissions.')
@@ -257,7 +258,7 @@ def describe_image(config, asset, store):
     headers={'Content-Type':'application/json'}
     if config.get('api_key'):headers['Authorization']='Bearer '+config['api_key']
     try:
-        response=requests.post(endpoint,json=payload,headers=headers,timeout=(10,900),allow_redirects=False)
+        response=llm_requests.post(endpoint,json=payload,headers=headers,timeout=(10,900),allow_redirects=False)
     except requests.Timeout as e:raise ValueError('The language model timed out while describing the image. Retry when it is ready.') from e
     except requests.RequestException as e:raise ValueError('Cannot reach the configured language model.') from e
     if response.status_code in (401,403):raise ValueError('The language model rejected authentication. Check the API key in Scene Writer.')

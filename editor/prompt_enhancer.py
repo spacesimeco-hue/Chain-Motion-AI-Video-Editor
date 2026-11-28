@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import requests
+from . import llm_requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 from .scene_writer import endpoint_url
 
@@ -36,7 +37,7 @@ def improve(config, prompt, frame, refs, store):
     if config.get('max_tokens') is not None:payload['max_tokens']=config['max_tokens']
     headers={'Content-Type':'application/json'}
     if config.get('api_key'):headers['Authorization']='Bearer '+config['api_key']
-    try:response=requests.post(endpoint,json=payload,headers=headers,timeout=(10,900),allow_redirects=False)
+    try:response=llm_requests.post(endpoint,json=payload,headers=headers,timeout=(10,900),allow_redirects=False)
     except requests.Timeout as e:raise ValueError('Prompt improvement timed out. Your original prompt is unchanged.') from e
     except requests.RequestException as e:raise ValueError('Cannot reach the configured language model. Your original prompt is unchanged.') from e
     if response.status_code in (401,403):raise ValueError('The language model rejected authentication. Check the API key in Scene Writer.')

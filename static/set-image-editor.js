@@ -1,3 +1,4 @@
+import {cancellableLLM} from './llm-request.js';
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export function setupImageEditor({api,capture,guard,status,getDoc,changed}){
  let assets={},seen=null,shownSet=null,busy=false,previousPrompt=null;
@@ -50,10 +51,10 @@ export function setupImageEditor({api,capture,guard,status,getDoc,changed}){
    status('Capturing the camera frame for prompt improvement…');
    const blob=await capture(),form=new FormData();form.append('file',blob,'camera.png');form.append('prompt',d.prompt);form.append('refs',JSON.stringify(d.refs));
    status('Rewriting the prompt with your connected language model…');
-   const result=await api('/api/set-studio/improve-prompt',form);
+   const result=await cancellableLLM(api,'/api/set-studio/improve-prompt',form,$('#edit-cancel-improve'));
    if(getDoc()!==doc||draft().prompt!==d.prompt||JSON.stringify(draft().refs)!==JSON.stringify(d.refs))throw Error('The set, prompt, or references changed while improving. Your current prompt was kept; retry to improve it.');
    previousPrompt={before:d.prompt,after:result.rewritten_prompt};draft().prompt=result.rewritten_prompt;$('#edit-prompt').value=result.rewritten_prompt;$('#edit-undo-prompt').hidden=false;changed();status('Prompt improved. Review it before queuing your image edit.');
-  }finally{button.disabled=false;button.textContent='Improve prompt'}
+  }catch(error){if(error.name!=='AbortError')throw error;status('Cancelled. The original prompt was kept. The remote model may finish in the background.');}finally{button.disabled=false;button.textContent='Improve prompt'}
  });
  $('#edit-undo-prompt').onclick=guard(()=>{
   if(!previousPrompt)return;
