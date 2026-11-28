@@ -596,7 +596,7 @@ def image_models():
 
 @app.post('/api/image-studio/rewrite')
 def image_rewrite(body:dict):
-    with store.lock: spec=image_studio.specification(body,store.data['assets'])
+    with store.lock: spec=image_studio.specification(body,store.data['assets'],for_rewrite=True)
     return image_studio.rewrite(scene_writer.read_config(store.root),spec,store)
 
 

@@ -3,7 +3,7 @@ import {aspectRatios,resolutions,imageDimensions} from './image-size.js';
 const drafts=new Map();
 const active=['queued','preparing','submitting','running','recovering','cancelling'];
 export async function showImageStudio(ctx){
- const {$,api,esc,modal,guard,toast,getProject,cacheAssets,showAsset,showCloudSetup}=ctx;
+ const {$,api,esc,modal,toast,getProject,cacheAssets,showAsset,showCloudSetup}=ctx;
  const pid=getProject().id,models=await api('/api/image-studio/models');
  const d=drafts.get(pid)||{model:'minimax',prompt:'',refs:[],name:'',aspect:'1:1',resolution:4,seed:42,randomize_seed:true,inference:'local'};
  drafts.set(pid,d);
@@ -14,6 +14,7 @@ export async function showImageStudio(ctx){
  <button id="image-cloud-setup" class="small">Cloud setup</button><p id="image-mode" class="hint"></p>
  <label class="field"><span>Output name</span><input id="image-name" value="${esc(d.name)}" placeholder="Optional image name"></label>
  <label class="field"><span>Prompt</span><textarea id="image-prompt" rows="8" placeholder="Describe the image you want, or the changes to your references…">${esc(d.prompt)}</textarea></label>
+ <p id="image-error" class="job-error" role="alert" hidden></p>
  <div class="row"><button id="image-rewrite" class="small">✦ Rewrite prompt</button><button id="image-cancel-rewrite" class="small" hidden>Cancel</button><button id="image-undo-rewrite" class="small" hidden>Undo rewrite</button></div>
  <p class="hint">Rewriting uses the LLM configured in Scene Writer. The model guide changes automatically when references are added or removed.</p>
  <div class="row"><label class="field"><span>Aspect ratio</span><select id="image-aspect">${aspectRatios.map(r=>`<option value="${r}" ${d.aspect===r?'selected':''}>${r}</option>`).join('')}</select></label><label class="field"><span>Resolution</span><select id="image-resolution"></select></label></div><p id="image-size-summary" class="hint"></p>
@@ -25,6 +26,13 @@ export async function showImageStudio(ctx){
  <p id="image-status" role="status" class="hint"></p><button id="image-queue" class="primary">✦ Queue image</button></div>
  <div><h3>Generated images & jobs</h3><p class="hint">Results are saved in this project’s asset library. Queue several images and continue editing.</p><div id="image-jobs"></div><button id="image-jobs-more" class="small" hidden>Load older image jobs</button></div></div>`, '<button id="image-done" class="primary">Back to editor</button>');
  const root=$('#image-studio'),live=()=>$('#image-studio')===root&&$('#modal').open&&getProject().id===pid;
+ const guard=fn=>async(...args)=>{
+  if(live())$('#image-error').hidden=true;
+  try{return await fn(...args)}catch(error){
+   if(live()){const el=$('#image-error');el.textContent=error.message||'Request failed. Please try again.';el.hidden=false;el.scrollIntoView({block:'nearest'});}
+   else toast(error.message||'Request failed.',true);
+  }
+ };
  const status=text=>{if(live())$('#image-status').textContent=text};
  const spec=()=>({...d,refs:d.model==='krea'?[]:[...d.refs],project_id:pid});
  const fingerprint=()=>JSON.stringify(spec());
@@ -81,7 +89,7 @@ export async function showImageStudio(ctx){
   try{const result=await cancellableLLM(api,'/api/image-studio/rewrite',spec(),$('#image-cancel-rewrite'));
    if(!live()||fingerprint()!==before){toast('Rewrite discarded because the image request changed.');return}
    previous={before:original,after:result.rewritten_prompt};d.prompt=result.rewritten_prompt;$('#image-prompt').value=d.prompt;$('#image-undo-rewrite').hidden=false;status('Prompt rewritten. Review it before generating.');
-  }catch(e){if(e.name!=='AbortError')throw e;status('Cancelled. Your prompt was kept. The remote model may finish in the background.');}
+  }catch(e){if(e.name!=='AbortError'){status('Rewrite failed. Your original prompt was kept.');throw e;}status('Cancelled. Your prompt was kept. The remote model may finish in the background.');}
   finally{rewriting=false;if(live())renderRefs()}
  });
  $('#image-undo-rewrite').onclick=guard(()=>{if(!previous||d.prompt!==previous.after)throw Error('The rewritten prompt was edited; keeping your changes.');d.prompt=previous.before;$('#image-prompt').value=d.prompt;previous=null;$('#image-undo-rewrite').hidden=true});

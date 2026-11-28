@@ -27,6 +27,31 @@ class ImageStudioTests(unittest.TestCase):
                 if model!='krea':self.assertIn('Edit' if count else 'Text to Image',guide)
             with self.assertRaises(ValueError):studio.specification(dict(model=model,refs=list(self.assets)[:maximum+1],prompt='Test'),self.assets)
 
+    def test_rewrite_accepts_guide_formats_and_rejects_incomplete_results(self):
+        for content in ['A finished image prompt.', '```text\nA finished image prompt.\n```', '<think>Plan</think>A finished image prompt.', '{"rewritten_prompt":"A finished image prompt."}', [{"type":"text","text":"A finished image prompt."}]]:
+            self.assertEqual(studio.parse_rewrite(content),'A finished image prompt.')
+        for content in ['', '{"rewritten_prompt":', '{"other":"value"}', '<think>unfinished']:
+            with self.assertRaises(ValueError):studio.parse_rewrite(content)
+        body=dict(model='minimax',prompt='Improve this',refs=['0'],width=1024,height=1024)
+        self.assertEqual(studio.specification(body,self.assets,for_rewrite=True)['refs'],['0'])
+        with self.assertRaises(ValueError):studio.specification(body,self.assets)
+
+    def test_lan_rewrite_delivers_plain_text_model_reply(self):
+        import asyncio
+        from starlette.requests import Request
+        from starlette.responses import JSONResponse
+        response=Mock(status_code=200)
+        response.json.return_value={'choices':[{'message':{'content':'A polished image prompt.'},'finish_reason':'stop'}]}
+        request=Request(dict(type='http',method='POST',scheme='http',path='/api/image-studio/rewrite',root_path='',query_string=b'',headers=[(b'host',b'192.168.88.10:8787'),(b'origin',b'http://192.168.88.10:8787'),(b'x-llm-request',b'lan-rewrite-test-123456')],server=('192.168.88.10',8787),client=('192.168.88.20',5000)))
+        async def exercise():
+            async def handler(request):
+                return JSONResponse(await asyncio.to_thread(server.image_rewrite,dict(model='minimax',prompt='A scene',width=1024,height=1024)))
+            result=await server.local_only(request,handler)
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(json.loads(result.body)['rewritten_prompt'],'A polished image prompt.')
+        with patch.object(server,'store',self.s),patch.object(server.app.state,'hosting',Mock(lan=True),create=True),patch('editor.scene_writer.read_config',return_value=dict(endpoint='http://localhost:1234',model='vision-llm')),patch('editor.image_studio.llm_requests.post',return_value=response):
+            asyncio.run(exercise())
+
     def test_model_resolution_ranges(self):
         for model in ['minimax','qwen','krea']:
             valid=[(2016,2016),(6304,3168)] if model=='minimax' else [(512,224),(4096,2304)]

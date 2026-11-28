@@ -15,7 +15,7 @@ MODELS={
  'qwen':dict(name='Qwen 2.1',max_refs=10,edit='image_qwen_image_2_1_image_edit.json',text='image_qwen_image_2_1_image_edit.json',edit_guide='Qwen2-1Image Edit Prompting Guide',text_guide='Qwen2-1Text to Image Prompting Guide'),
  'krea':dict(name='Krea2 Turbo',max_refs=0,text='image_krea2_turbo_t2i.json',text_guide='Krea2 Prompting Guide')}
 
-def specification(body, assets):
+def specification(body, assets, *, for_rewrite=False):
     model=body.get('model','minimax')
     if model not in MODELS: raise ValueError('Choose MiniMax H3, Qwen 2.1 or Krea2.')
     refs=body.get('refs',[])
@@ -23,6 +23,9 @@ def specification(body, assets):
         raise ValueError(f"{MODELS[model]['name']} supports up to {MODELS[model]['max_refs']} image references.")
     prompt=body.get('prompt','')
     if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>30000: raise ValueError('Enter an image prompt (up to 30,000 characters).')
+    if for_rewrite:
+        # Rewriting does not allocate an image; tolerate drafts from older tabs.
+        return dict(model=model,refs=refs[:],prompt=prompt.strip(),width=body.get('width',1024),height=body.get('height',1024))
     default=2016 if model=='minimax' else 1024
     width,height=body.get('width',default),body.get('height',default)
     if any(not isinstance(v,int) or isinstance(v,bool) or not 32<=v<=8192 or v%32 for v in (width,height)):
@@ -87,7 +90,7 @@ def graph(spec,images,prefix):
 def rewrite(config,spec,store):
     if not config.get('model'):raise ValueError('Configure a language model in Scene Writer first.')
     guide=guide_for(spec['model'],spec['refs'])
-    system=(ROOT/guide).read_text()+'\n\nReturn a JSON object containing rewritten_prompt with the finished image prompt. Preserve any aspect-ratio fields required by the guide. Do not include markdown fences.'
+    system=(ROOT/guide).read_text()+'\n\nReturn only the finished image prompt in the format required by this guide. Do not include reasoning or commentary.'
     content=[dict(type='text',text=f"User image request: {spec['prompt']}\nUser Aspect Ratio Selection: {spec['width']}:{spec['height']}")]
     with store.lock:assets={aid:copy.deepcopy(store.data['assets'][aid]) for aid in spec['refs']}
     for i,aid in enumerate(spec['refs'],1):
@@ -106,11 +109,34 @@ def rewrite(config,spec,store):
     if response.status_code!=200:raise ValueError(f'Language model returned HTTP {response.status_code}. Check its configuration and image support.')
     try:
         choice=response.json()['choices'][0]
-        if choice.get('finish_reason')=='length':raise ValueError('Incomplete response')
-        text=choice['message']['content'].strip()
-        if text.startswith('```'):text='\n'.join(text.splitlines()[1:-1])
-        result=json.loads(text);prompt=result.get('rewritten_prompt',result.get('expanded_caption'))
-        if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>30000:raise ValueError('Invalid prompt')
-    except (ValueError,KeyError,IndexError,TypeError,AttributeError) as error:raise ValueError('The LLM returned an incomplete rewrite. Your original prompt was kept.') from error
+        if choice.get('finish_reason')=='length':
+            raise ValueError('The rewrite was cut short. Increase the response limit in Scene Writer or on the LLM server and retry.')
+        if choice.get('finish_reason')=='content_filter':
+            raise ValueError('The language model declined to return a rewrite.')
+        prompt=parse_rewrite(choice['message']['content'])
+    except (KeyError,IndexError,TypeError,AttributeError) as error:
+        raise ValueError('The LLM response did not contain a finished prompt. Your original prompt was kept.') from error
     llm_requests.check()
     return dict(rewritten_prompt=prompt.strip(),guide=guide)
+
+
+def parse_rewrite(content):
+    """Accept the prose or JSON formats requested by the supplied model guides."""
+    import re
+    if isinstance(content,list):
+        content='\n'.join(part.get('text','') for part in content if isinstance(part,dict) and part.get('type')=='text')
+    if not isinstance(content,str):raise ValueError('The LLM returned no prompt text. Your original prompt was kept.')
+    text=content.strip()
+    text=re.sub(r'<think>.*?</think>', '', text, flags=re.S).strip()
+    if '<think>' in text:raise ValueError('The LLM returned unfinished reasoning instead of a prompt.')
+    if text.startswith('```') and text.endswith('```'):
+        text='\n'.join(text.splitlines()[1:-1]).strip()
+    if text.startswith(('{','[')):
+        try:
+            result=json.loads(text)
+            text=result.get('rewritten_prompt',result.get('expanded_caption')) if isinstance(result,dict) else None
+        except ValueError as error:
+            raise ValueError('The LLM returned incomplete JSON. Your original prompt was kept; retry the rewrite.') from error
+    if not isinstance(text,str) or not text.strip() or len(text)>30000:
+        raise ValueError('The LLM returned an empty or invalid prompt. Your original prompt was kept.')
+    return text.strip()

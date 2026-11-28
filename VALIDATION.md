@@ -202,3 +202,10 @@ Exact supplied full-reference candidate: detected preliminary duplicate audio se
 - Added eight common aspect ratios and model-specific resolution menus: 0.5–4K longest edge for Qwen/Krea and 4–20 MP for MiniMax. All output dimensions align to 32 pixels; backend rejects dimensions outside model ranges.
 - Seven Image Studio backend tests pass. Preset tests cover every model/ratio/resolution combination, area boundaries, aspect-ratio tolerance, and alignment; frontend syntax check passes.
 - Browser verified 4K 16:9 produces 4096×2304, MiniMax defaults to 2016×2016 (4.06 MP), and selected references render as 72×72 thumbnails in a CSS grid. Bumped the stylesheet version after detecting cached old styles. No render jobs submitted.
+
+### Image Studio rewrite delivery and visible errors (2026-11-28)
+
+- Rewrite replies accept guide-native prose, fenced prose, supported JSON, and text content blocks; incomplete/empty responses still fail without replacing the draft. Removed the conflicting forced-JSON instruction from prose guides.
+- Prompt rewrites no longer apply rendering-size limits, allowing older browser drafts to rewrite while generation remains validated.
+- Image Studio failures display persistently inside the dialog with an alert and retain the original prompt. Versioned frontend assets ensure LAN browsers reload the fix.
+- Nine backend Image Studio tests pass, including a simulated LAN-origin request through middleware returning a plain-text LLM answer. A frontend test verifies visible error text, restored controls, and preserved prompt. No live LLM inference submitted; exact reported remote reply was not available. Restarted the idle editor; changes remain local.
